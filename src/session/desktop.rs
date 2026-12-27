@@ -1,6 +1,6 @@
 use super::*;
 use async_channel::Receiver;
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub enum Action {
@@ -40,7 +40,6 @@ pub struct View {
 pub(super) struct Bridge {
     commands: Receiver<Action>,
     publish_fn: Arc<dyn Fn(View) + Send + Sync>,
-    pub(super) fetching: Arc<AtomicBool>,
 }
 pub(super) fn attr(v: &Value, k: &str) -> Option<String> {
     match &v[k] {
@@ -164,7 +163,6 @@ pub fn backend(
     let ui = Bridge {
         commands,
         publish_fn: Arc::new(publish),
-        fetching: Default::default(),
     };
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -178,8 +176,6 @@ pub fn backend(
                         Duration::from_secs(365 * 86400),
                         Duration::from_secs(1),
                         |budget| {
-                            ui.fetching
-                                .store(false, std::sync::atomic::Ordering::Release);
                             ui.publish(&Cache::default(), false, false);
                             run_host(budget, Some(&ui))
                         },

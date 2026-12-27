@@ -197,6 +197,9 @@ pub struct RadioStatus {
 }
 #[derive(Clone, Default)]
 pub struct SettingsState {
+    pub pending_toggle: Option<Toggle>,
+    pub pending_choice: Option<Choice>,
+    pub(super) write_revision: u64,
     pub region: String,
     pub conflict: Option<(u8, String, String)>,
     pub toggles: Vec<Toggle>,
@@ -384,6 +387,7 @@ pub(super) async fn read(owner: Option<u32>, tx: &watch::Sender<Cache>) -> Resul
         c.more.settings.conflict = None;
     });
     read_explorer(tx).await;
+    let revision = tx.borrow().more.settings.write_revision;
     let catalog = rpc(owner, "smartshare.featureSettings.getAll", json!({})).await?;
     let mut toggles: Vec<_> = catalog["features"]
         .as_array()
@@ -430,6 +434,10 @@ pub(super) async fn read(owner: Option<u32>, tx: &watch::Sender<Cache>) -> Resul
     }
     tx.send_modify(|c| {
         let previous = &mut c.more.settings;
+        // A late page read must not revert a newer write and readback.
+        if previous.write_revision != revision && previous.loaded {
+            return;
+        }
         previous.toggles = toggles;
         previous.choices = choices;
         previous.loaded = true;
@@ -671,10 +679,17 @@ pub(super) async fn set(
     enabled: bool,
 ) -> Result<()> {
     let owner = Some(require_owner(owner)?);
-    ensure!(
-        selected.enabled != enabled && get_toggle(owner, &selected.kind).await? == selected.enabled,
-        "开关已变化，请刷新"
-    );
+    ensure!(selected.enabled != enabled, "开关值无变化");
+    if get_toggle(owner, &selected.kind).await? == enabled {
+        store_toggle(
+            tx,
+            Toggle {
+                kind: selected.kind,
+                enabled,
+            },
+        );
+        return Ok(());
+    }
     if !enabled {
         let idle = {
             let c = tx.borrow();

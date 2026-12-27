@@ -150,6 +150,9 @@ fn disabled(v: &View, op: Op) -> bool {
 
 impl Panel {
     fn route(&mut self, to: Route, cx: &mut Context<Self>) {
+        if matches!(to, Route::Home | Route::List(_)) {
+            let _ = self.tx.try_send(Msg::SyncDevices);
+        }
         self.selection.route = to;
         self.selection.confirm = None;
         cx.notify();

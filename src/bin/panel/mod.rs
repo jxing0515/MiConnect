@@ -226,6 +226,9 @@ impl Panel {
             Page::Clips => Request::Clipboard,
         };
         let _ = self.cmd.try_send(Action::Tool(request));
+        if page == Page::Devices {
+            let _ = self.tx.try_send(Msg::SyncDevices);
+        }
         if page == Page::Controls {
             let _ = self.cmd.try_send(Action::Control(session::Control::Read));
         }

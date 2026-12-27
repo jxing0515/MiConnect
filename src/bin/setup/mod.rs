@@ -208,7 +208,15 @@ impl Render for Setup {
         let (title, hint) = match self.state.mode {
             Mode::Fresh => (
                 "尚未安装互联运行时",
-                "下载原厂包或选择本地 EXE，再安装六项手动服务。安装不包含硬件驱动。",
+                "下载或选择小米电脑管家安装包，安装设备互联所需的后台服务。安装不包含硬件驱动。",
+            ),
+            Mode::Owned if self.state.store_blocked => (
+                "旧版运行时需要更新",
+                "请选用原厂安装包并点击“修复运行时”，移除应用宝组件后再启动互联。",
+            ),
+            Mode::External if self.state.store_blocked => (
+                "外部运行时包含应用宝组件或无法检查",
+                "已暂停启动，避免拉起应用宝。请先通过原管理程序移除该运行时，再安装 MiConnect 自管运行时。",
             ),
             Mode::External if self.state.ready => (
                 "正在使用已有运行时",

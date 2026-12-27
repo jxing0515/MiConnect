@@ -27,6 +27,7 @@ enum Msg {
     Toggle(Instant),
     Close,
     Blur,
+    SyncDevices,
     Refresh,
     State(View),
     SendFiles(Vec<PathBuf>),
@@ -516,6 +517,7 @@ fn main() {
                 let clipboard_shortcut = std::rc::Rc::new(std::cell::Cell::new(false));
                 let mut open_clips = None;
                 let mut busy = false;
+                let mut last_sync = None;
                 let mut draw = 0.;
                 let mut quitting = false;
                 let mut dismissed: Option<Instant> = None;
@@ -835,8 +837,18 @@ fn main() {
                                 });
                             }
                         }
+                        Msg::SyncDevices => {
+                            let now = Instant::now();
+                            if !busy
+                                && sync_due(last_sync, now, &view)
+                                && cmd.try_send(Action::Refresh).is_ok()
+                            {
+                                last_sync = Some(now);
+                            }
+                        }
                         Msg::Refresh => {
                             if !busy && cmd.try_send(Action::Refresh).is_ok() {
+                                last_sync = Some(Instant::now());
                                 if view.listening {
                                     let _ = cmd.try_send(Action::Control(session::Control::Read));
                                 }
@@ -973,6 +985,8 @@ fn main() {
                             draw = start.elapsed().as_secs_f64() * 1000.;
                             panel = created.ok();
                             if let Some(w) = panel {
+                                // The panel already has the cached view. Never wait for an RPC here.
+                                let _ = tx.try_send(Msg::SyncDevices);
                                 if let Some(paths) = pending_files.take() {
                                     let _ = w.update(cx, |p, _, cx| p.set_send_files(paths, cx));
                                 } else if show_clips && view.listening {
@@ -1000,14 +1014,6 @@ fn main() {
                                     });
                                 }
                             }
-                            if view.failed
-                                || (!view.listening
-                                    && view
-                                        .updated
-                                        .is_some_and(|t| t.elapsed() > Duration::from_secs(10)))
-                            {
-                                let _ = tx.try_send(Msg::Refresh);
-                            }
                         }
                     }
                 }
@@ -1021,5 +1027,36 @@ fn main() {
         {
             managed::show_error(&format!("无法打开部署窗口：{err}"));
         }
+    }
+}
+
+fn sync_due(last: Option<Instant>, now: Instant, view: &View) -> bool {
+    // Initial connection already requests a snapshot. A failed session needs a retry.
+    (view.listening || view.failed || view.updated.is_some())
+        && last.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1))
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+
+    #[test]
+    fn opening_with_live_cache_refreshes_but_rapid_navigation_coalesces() {
+        let now = Instant::now();
+        let mut view = View::default();
+        assert!(!sync_due(None, now, &view));
+        view.failed = true;
+        assert!(sync_due(None, now, &view));
+        view.failed = false;
+        view.updated = Some(now);
+        assert!(sync_due(None, now, &view));
+        view.listening = true;
+        assert!(sync_due(None, now, &view));
+        assert!(!sync_due(
+            Some(now),
+            now + Duration::from_millis(500),
+            &view
+        ));
+        assert!(sync_due(Some(now), now + Duration::from_secs(1), &view));
     }
 }

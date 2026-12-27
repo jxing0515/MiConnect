@@ -12,6 +12,32 @@ use winreg::{RegKey, enums::HKEY_LOCAL_MACHINE};
 const SCRIPT: &str = include_str!("../../scripts/Manage-Runtime.ps1");
 const MARKER: &str = ".xiaomiconnect-runtime.json";
 
+const BUNDLED_STORE: [&str; 4] = [
+    "PcyybAssistant.exe",
+    "pcyyb_sdk_dll.dll",
+    "AndrowsInstaller.exe",
+    "androws_logo.png",
+];
+
+fn store_member(name: &str) -> bool {
+    let leaf = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    BUNDLED_STORE
+        .iter()
+        .any(|file| leaf.eq_ignore_ascii_case(file))
+}
+
+pub(crate) fn check_runtime(root: &Path) -> Result<()> {
+    for dir in [root.to_owned(), root.join("MiSmartShare")] {
+        for name in BUNDLED_STORE {
+            ensure!(
+                !dir.join(name).try_exists()?,
+                "当前运行时含应用宝组件，已阻止启动。请先修复自管运行时。"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn safe_member(name: &str) -> bool {
     !name.is_empty()
         && !name.contains(':')
@@ -77,6 +103,13 @@ pub fn unpack(packed: &Path, folder: &Path) -> Result<()> {
             return Err(io::Error::other(format!("invalid archive member {}", entry.name)).into());
         }
         remaining -= entry.size;
+        if !entry.is_directory && store_member(name) {
+            // Consume skipped members as well, including members of a solid 7z block.
+            if io::copy(data, &mut io::sink())? != entry.size {
+                return Err(io::Error::other("truncated optional member").into());
+            }
+            return Ok(true);
+        }
         let path = folder.join(name);
         let parent = if entry.is_directory {
             path.as_path()
@@ -118,6 +151,7 @@ pub enum Mode {
 
 pub struct State {
     pub mode: Mode,
+    pub store_blocked: bool,
     pub registered: usize,
     pub ready: bool,
     pub root: Option<&'static str>,
@@ -163,7 +197,9 @@ pub fn inspect() -> State {
         Mode::External => paths[0].as_deref().and_then(resolve_runtime),
         _ => None,
     };
-    let ready = registered == SPECS.len()
+    let store_blocked = root.is_some_and(|r| check_runtime(Path::new(r)).is_err());
+    let ready = !store_blocked
+        && registered == SPECS.len()
         && root.is_some_and(|r| {
             let dir = Path::new(r);
             dir.join(HOST_FILE).is_file()
@@ -172,6 +208,7 @@ pub fn inspect() -> State {
         });
     State {
         mode,
+        store_blocked,
         registered,
         ready,
         root,
@@ -397,6 +434,26 @@ pub fn apply(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn store_files_are_excluded_and_block_legacy_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let share = root.join("MiSmartShare");
+        std::fs::create_dir(&share).unwrap();
+        assert!(!store_member("MiSmartShareHost.exe"));
+        assert!(!store_member("PcyybAssistant.exe.bak"));
+        for file in BUNDLED_STORE {
+            assert!(store_member(&format!(
+                "MiSmartShare/{}",
+                file.to_lowercase()
+            )));
+            assert!(store_member(&format!(r"MiSmartShare\{file}")));
+            std::fs::write(share.join(file), []).unwrap();
+            assert!(check_runtime(root).is_err());
+            std::fs::remove_file(share.join(file)).unwrap();
+            check_runtime(root).unwrap();
+        }
+    }
     #[test]
     fn archives_only_allow_relative_members() {
         assert!(safe_member(r"MiSmartShare\handoff\handoff_svc.exe"));

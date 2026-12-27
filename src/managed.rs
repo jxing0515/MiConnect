@@ -1005,6 +1005,7 @@ fn helper_run(args: &[String]) -> Result<i32> {
     let root = resolve_runtime(&xiaomi.image_path)
         .context("Unsupported XiaomiService path")?
         .to_owned();
+    deploy::check_runtime(Path::new(&root))?;
     verify_signed_file(Path::new(&format!("{root}\\{HOST_FILE}")))?;
     scm.runtime = Some(root);
     let initial = prepare(&mut scm)?;

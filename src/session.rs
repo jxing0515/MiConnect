@@ -67,6 +67,7 @@ fn runtime_root() -> Result<&'static Path> {
                 .find(|r| Path::new(r).join(Devices.target().1).is_file())
         })
         .context("缺少互联运行时")?;
+    crate::managed::deploy::check_runtime(Path::new(root))?;
     Ok(Path::new(root))
 }
 async fn signed_host(exe: &str) -> Result<std::path::PathBuf> {
@@ -575,22 +576,22 @@ async fn watch_host(
                     if let Some(Action::Tool(request))=cmd{ensure!(queue.send(request).is_ok(),"tool worker stopped");continue}
                     if let Some(Action::More(request))=cmd{ensure!(more_queue.send(request).is_ok(),"more worker stopped");continue}
                     if !matches!(cmd,Some(Action::Refresh)) {break}
-                    let base=rx.borrow().catalog_revision;
-                    let sender=tx.clone();
-                    let ui=ui.unwrap().clone();
-                    if !ui.fetching.swap(true,std::sync::atomic::Ordering::AcqRel) {
+                    if refreshes.is_empty() {
+                        let base=rx.borrow().catalog_revision;
+                        let sender=tx.clone();
                         refreshes.spawn(async move {
                             services::check(&sender).await;
-                            let result=refresh(Some(pid),&sender,base).await;
-                            ui.fetching.store(false,std::sync::atomic::Ordering::Release);
-                            ui.publish(&sender.borrow(),true,result.is_err());
+                            refresh(Some(pid),&sender,base).await
                         });
                     }
                 },
                 Some(outcome)=batteries.join_next()=>{if ui.is_none(){println!("battery request accepted={}",outcome.unwrap_or(false));}},
                 Some(_)=hardware_jobs.join_next()=>{},
                 Some(_)=link_jobs.join_next()=>{},
-                Some(_)=refreshes.join_next()=>{
+                Some(result)=refreshes.join_next()=>{
+                    if let Some(ui)=ui {
+                        ui.publish(&rx.borrow_and_update(),true,!matches!(result,Ok(Ok(()))));
+                    }
                 },
                 _ = heartbeat.tick() => {
                     if batteries.is_empty(){
@@ -602,7 +603,7 @@ async fn watch_host(
                     if refreshes.is_empty() && retries.due(&rx.borrow(),listening.elapsed().as_secs()) {
                         let sender=tx.clone();
                         let base=rx.borrow().catalog_revision;
-                        refreshes.spawn(async move{let _=refresh(Some(pid),&sender,base).await;});
+                        refreshes.spawn(async move{refresh(Some(pid),&sender,base).await});
                     }
                     tx.send_if_modified(|c|c.levels.expire());
                     if host.try_wait()?.is_some() {

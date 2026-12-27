@@ -322,7 +322,25 @@ pub(super) fn worker(
 }
 
 async fn handle(owner: Option<u32>, tx: &watch::Sender<Cache>, request: MoreRequest) {
-    note(tx, "");
+    let writing = matches!(request, MoreRequest::Toggle(..) | MoreRequest::Choice(..));
+    tx.send_modify(|c| {
+        c.more.note.clear();
+        match &request {
+            MoreRequest::Toggle(t, enabled) => {
+                c.more.settings.pending_toggle = Some(Toggle {
+                    kind: t.kind.clone(),
+                    enabled: *enabled,
+                })
+            }
+            MoreRequest::Choice(t, value) => {
+                c.more.settings.pending_choice = Some(Choice {
+                    kind: t.kind,
+                    value: *value,
+                })
+            }
+            _ => {}
+        }
+    });
     let result: Result<()> = match request {
         MoreRequest::Read(section) => match section {
             Section::Camera => camera::read(owner, tx).await,
@@ -387,6 +405,13 @@ async fn handle(owner: Option<u32>, tx: &watch::Sender<Cache>, request: MoreRequ
         MoreRequest::PowerSave(enabled) => settings::set_power_save(owner, tx, enabled).await,
         MoreRequest::PinDevice(id, pinned) => account::set_pinned(owner, tx, id, pinned).await,
     };
+    if writing {
+        tx.send_modify(|c| {
+            c.more.settings.pending_toggle = None;
+            c.more.settings.pending_choice = None;
+            c.more.settings.write_revision += 1;
+        });
+    }
     if let Err(error) = result {
         report_failure(tx, &error);
     }
@@ -411,4 +436,35 @@ fn clipboard_shortcut_ignores_subscription_ack() {
     assert!(state.continuity.clipboard_open_request.is_none());
     assert!(state.event(event, &json!({})));
     assert!(state.continuity.clipboard_open_request.is_some());
+}
+
+#[tokio::test]
+async fn toggle_readback_clears_pending_and_does_not_repeat_a_write() {
+    let (tx, _) = watch::channel(Cache::default());
+    let read = "smartshare.relayBox.clipboardSync.getSwitch";
+    let write = "smartshare.relayBox.clipboardSync.setSwitch";
+    let request = MoreRequest::Toggle(
+        Toggle {
+            kind: ToggleKind::Clipboard,
+            enabled: false,
+        },
+        true,
+    );
+    REPLIES.with_borrow_mut(|r| r.insert(read.into(), json!({"enabled":false})));
+    SENT.with_borrow_mut(|s| s.clear());
+    handle(Some(7), &tx, request.clone()).await;
+    {
+        let c = tx.borrow();
+        assert!(c.more.settings.pending_toggle.is_none());
+        assert!(!c.more.settings.toggles[0].enabled);
+        assert!(c.more.note.contains("开关未生效"));
+    }
+    REPLIES.with_borrow_mut(|r| r.insert(read.into(), json!({"enabled":true})));
+    handle(Some(7), &tx, request).await;
+    assert!(tx.borrow().more.settings.toggles[0].enabled);
+    SENT.with_borrow_mut(|s| {
+        assert_eq!(s.iter().filter(|(m, _)| m == write).count(), 1);
+        s.clear();
+    });
+    REPLIES.with_borrow_mut(|r| r.clear());
 }

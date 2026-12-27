@@ -56,7 +56,14 @@ impl Panel {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let label = toggle.kind.title();
-        let enabled = toggle.enabled;
+        let pending = self
+            .view
+            .more
+            .settings
+            .pending_toggle
+            .as_ref()
+            .filter(|p| p.kind == toggle.kind);
+        let enabled = pending.unwrap_or(toggle).enabled;
         let mut row = div()
             .flex()
             .items_center()
@@ -65,13 +72,19 @@ impl Panel {
             .px_4()
             .py_2()
             .child(div().flex_1().min_w(px(0.)).child(label))
-            .child(note(if enabled { "开" } else { "关" }));
+            .child(note(if pending.is_some() {
+                "正在保存…"
+            } else if enabled {
+                "开"
+            } else {
+                "关"
+            }));
         if self.view.listening {
             let toggle = toggle.clone();
             row = row.child(
                 div()
                     .id(("switch", index))
-                    .cursor_pointer()
+                    .when(pending.is_some(), |d| d.opacity(0.65))
                     .flex()
                     .items_center()
                     .w(px(40.))
@@ -90,16 +103,21 @@ impl Panel {
                         })
                         .size(px(13.)),
                     )
-                    .on_click(cx.listener(move |p, _, _, cx| {
-                        p.selection.more_confirm = Some((
-                            format!("确认{}「{label}」？", if enabled { "关闭" } else { "开启" }),
-                            MoreRequest::Toggle(toggle.clone(), !enabled),
-                        ));
-                        cx.notify();
-                    })),
+                    .when(pending.is_none(), |d| {
+                        d.cursor_pointer().on_click(cx.listener(move |p, _, _, cx| {
+                            p.apply_setting(MoreRequest::Toggle(toggle.clone(), !enabled), cx);
+                        }))
+                    }),
             );
         }
         row
+    }
+
+    fn apply_setting(&mut self, request: MoreRequest, cx: &mut Context<Self>) {
+        if self.cmd.try_send(Action::More(request)).is_err() {
+            self.view.more.note = "互联已断开，设置未保存".into();
+            cx.notify();
+        }
     }
 
     pub(super) fn more(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -575,6 +593,11 @@ impl Panel {
                         }
                         if tab == 5 {
                             for (i, choice) in state.settings.choices.iter().enumerate() {
+                                let pending = state
+                                    .settings
+                                    .pending_choice
+                                    .as_ref()
+                                    .filter(|p| p.kind == choice.kind);
                                 let mut options = div()
                                     .flex()
                                     .gap_1()
@@ -584,7 +607,7 @@ impl Panel {
                                 for (value, label) in
                                     choice.kind.options().iter().copied().enumerate()
                                 {
-                                    let active = choice.value == value as u8;
+                                    let active = pending.unwrap_or(choice).value == value as u8;
                                     let mut segment = div()
                                         .id(("choice", i * 8 + value))
                                         .flex()
@@ -599,23 +622,19 @@ impl Panel {
                                     if active {
                                         segment =
                                             segment.bg(rgb(0x0067c0)).text_color(rgb(0xffffff));
-                                    } else if self.view.listening {
+                                    } else if self.view.listening && pending.is_none() {
                                         let choice = choice.clone();
                                         segment = segment
                                             .cursor_pointer()
                                             .hover(|s| s.bg(gpui::rgba(0x88888826)))
                                             .on_click(cx.listener(move |p, _, _, cx| {
-                                                p.selection.more_confirm = Some((
-                                                    format!(
-                                                        "将{}改为「{label}」？",
-                                                        choice.kind.title()
-                                                    ),
+                                                p.apply_setting(
                                                     MoreRequest::Choice(
                                                         choice.clone(),
                                                         value as u8,
                                                     ),
-                                                ));
-                                                cx.notify();
+                                                    cx,
+                                                );
                                             }));
                                     } else {
                                         segment = segment.opacity(0.55);
@@ -634,6 +653,7 @@ impl Panel {
                                             r.border_t_1().border_color(gpui::rgba(0x88888825))
                                         })
                                         .child(choice.kind.title())
+                                        .when(pending.is_some(), |row| row.child(note("正在保存…")))
                                         .child(options),
                                 );
                                 empty = false;

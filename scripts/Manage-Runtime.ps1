@@ -25,6 +25,7 @@ $spec=[ordered]@{
 $critical=@('XiaomiPCManager.exe','XiaomiPCManager.dll','XiaomiHost.exe','xpmcli.exe','MiSmartShare\MiSmartShareHost.exe','MiSmartShare\MiDropTransfer.dll')
 $tar='C:\Windows\System32\tar.exe'
 $marker='.xiaomiconnect-runtime.json'
+$excluded=@('PcyybAssistant.exe','pcyyb_sdk_dll.dll','AndrowsInstaller.exe','androws_logo.png')
 
 function Assert-XiaomiSignature([string]$Path) {
     $sig=Get-AuthenticodeSignature -LiteralPath $Path
@@ -174,12 +175,16 @@ function Expand-Part($Container,[string]$Name,[string]$Folder,[string]$Only='') 
         $log = & $Extractor --runtime-unpack $packed $Folder | Out-String
         if ($LASTEXITCODE -ne 0) {throw "原生解压失败 $Name $log"}
     } elseif ($Only) { & $tar -xf $packed -C $Folder $Only }
-    else { & $tar -xf $packed -C $Folder }
+    else {
+        $skip=foreach($file in $excluded){"--exclude=$file";"--exclude=*/$file"}
+        & $tar -xf $packed -C $Folder @skip
+    }
     if ($LASTEXITCODE -ne 0) {throw "解压失败 $Name"}
     Remove-Item -LiteralPath $packed
     foreach ($member in $group[0].files) {
         if ($Only -and $Only -ne $member) { continue }
         $path=Get-MemberPath $Folder $member
+        if ([IO.Path]::GetFileName($path) -in $excluded) { continue }
         if (!(Test-Path -LiteralPath $path -PathType Leaf)) {throw "缺少文件 $member"}
     }
 }
@@ -206,6 +211,7 @@ function Get-RuntimeFiles([string]$Folder) {
 }
 function Write-Inventory([string]$Folder) {
     $items=foreach ($file in (Get-RuntimeFiles $Folder)) {
+        if ($file.Name -in $excluded) {throw "拒绝部署应用宝组件 $($file.Name)"}
         [pscustomobject]@{Name=$file.FullName.Substring($Folder.Length+1);Hash=(Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash}
     }
     $data=[ordered]@{Owner='XiaomiConnect';Version=$version;Account=[bool]$Account;Files=@($items)}
