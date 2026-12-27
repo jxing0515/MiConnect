@@ -79,6 +79,25 @@ function Get-LocalPackage {
     if (!(Test-Path -LiteralPath $cache -PathType Leaf)) { throw "请先用普通权限运行 -Action Download 或指定 -Package 原厂安装包" }
     return $cache
 }
+function Publish-Package([string]$part,[string]$cache) {
+    Assert-PlainPath $part
+    Assert-XiaomiSignature $part
+    $null=Read-Container $part 'XiaomiPCManager' $version
+    Assert-PlainPath $cache
+    if (Test-Path -LiteralPath $cache) {
+        if (!(Test-Path -LiteralPath $cache -PathType Leaf)) {throw "缓存路径被目录占用，请选择本地包：$cache"}
+        if ((Get-Item -LiteralPath $part).Length -eq (Get-Item -LiteralPath $cache).Length -and
+            (Get-FileHash -LiteralPath $part -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $cache -Algorithm SHA256).Hash) {
+            Write-Output "缓存与新下载的原厂包一致，无需替换：$cache"
+            return
+        }
+        $previous=$part+'.old'
+        if (Test-Path -LiteralPath $previous) {throw '缓存备份路径已被占用，请重试'}
+        [IO.File]::Replace($part,$cache,$previous)
+        Write-Output "旧缓存已保留：$previous"
+    } else { [IO.File]::Move($part,$cache) }
+    Write-Output "已缓存经验证的原厂安装包 $cache"
+}
 function Save-Package {
     $dir=Split-Path -Parent $cache
     Assert-PlainPath $dir
@@ -98,16 +117,7 @@ function Save-Package {
                 $output.Write($buf,0,$n)
             }
         } finally { $output.Dispose(); $inputStream.Dispose() }
-        Assert-XiaomiSignature $part
-        $null=Read-Container $part 'XiaomiPCManager' $version
-        Assert-PlainPath $cache
-        if (Test-Path -LiteralPath $cache) {
-            Assert-XiaomiSignature $cache
-            $null=Read-Container $cache 'XiaomiPCManager' $version
-            [IO.File]::Replace($part,$cache,($part+'.old'))
-            Remove-Item -LiteralPath ($part+'.old')
-        } else { [IO.File]::Move($part,$cache) }
-        Write-Output "已缓存经验证的原厂安装包 $cache"
+        Publish-Package $part $cache
     } finally {
         $response.Dispose()
         if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part }
@@ -476,6 +486,25 @@ function Test-PayloadTransaction {
     }
     function Assert-Mock([bool]$ok,[string]$message) {if (!$ok){throw $message}}
     try {
+        & {
+            [void][IO.Directory]::CreateDirectory($base)
+            $cache=Join-Path $base 'cached.exe'
+            $part=Join-Path $base 'download.exe'
+            function Assert-XiaomiSignature($path) {if ([IO.File]::ReadAllText($path) -eq 'broken') {throw 'bad signature'}}
+            function Read-Container($path) {if ([IO.File]::ReadAllText($path) -ne 'verified') {throw 'wrong version'}}
+            [IO.File]::WriteAllText($cache,'broken')
+            foreach ($invalid in 'broken','outdated') {
+                [IO.File]::WriteAllText($part,$invalid)
+                try {Publish-Package $part $cache;throw 'invalid download accepted'} catch {if ($_.Exception.Message -notin 'bad signature','wrong version') {throw}}
+                Assert-Mock ([IO.File]::ReadAllText($cache) -eq 'broken') 'failed download changed cache'
+            }
+            [IO.File]::WriteAllText($part,'verified')
+            $null=Publish-Package $part $cache
+            Assert-Mock ([IO.File]::ReadAllText($cache) -eq 'verified' -and [IO.File]::ReadAllText($part+'.old') -eq 'broken') 'cache recovery failed'
+            [IO.File]::WriteAllText($part,'verified')
+            $null=Publish-Package $part $cache
+            Assert-Mock ([IO.File]::Exists($part) -and [IO.File]::ReadAllText($part+'.old') -eq 'broken') 'identical download replaced cache'
+        }
         Assert-Mock (Resolve-Account) 'missing account not selected'
         $services.MiService=@{PathName='"C:\external\MiService.exe"';StartMode='Disabled'}
         try {Resolve-Account;throw 'disabled account accepted'} catch {if ($_.Exception.Message -notlike '*MiService*'){throw}}
