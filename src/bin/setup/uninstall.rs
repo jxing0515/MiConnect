@@ -44,6 +44,9 @@ fn register_current() -> Result<()> {
 }
 
 pub(super) fn register() {
+    if let Err(e) = shell::migrate_integrations() {
+        managed::show_error(&format!("无法更新资源管理器菜单：{e:#}"));
+    }
     if let Err(e) = register_current() {
         managed::show_error(&format!(
             "无法登记 Windows 卸载入口：{e:#}。仍可从设置卸载。"
