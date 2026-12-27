@@ -233,9 +233,44 @@ function Get-BlockingClients {
     Get-Process -Name 'XiaomiHost','MiSmartShareHost','HyperFluent.Desktop','XiaomiPCManager','MiConnect','miconnect-probe','xiaomi-connect','xiaomi-probe' -ErrorAction SilentlyContinue |
         Where-Object { $_.ProcessName -notin 'MiConnect','xiaomi-connect' -or $_.Id -notin $MaintenancePids }
 }
-function Assert-Available {
+function Stop-UninstallClients {
+    $path=Join-Path $root 'XiaomiHost.exe'
     $clients=@(Get-BlockingClients)
-    if ($inventory -and $clients.Count -eq 1 -and $clients[0].ProcessName -eq 'XiaomiHost' -and
+    if ($clients.Count -and !($clients.Count -eq 1 -and $clients[0].ProcessName -eq 'XiaomiHost' -and $clients[0].Path -ieq $path)) {
+        throw "请先退出互联客户端和宿主：$(($clients.ProcessName | Sort-Object -Unique) -join '、')"
+    }
+    # Check every registration before stopping any service. Never force dependents.
+    Assert-ServiceState -AllowRunning
+    foreach ($name in 'handoff_service','DistributedService','micont_service','MAFSvr','XiaomiService','dist_service','MiService') {
+        if (!$spec.Contains($name)) {continue}
+        $svc=Get-Registration $name
+        if (!$svc -or $svc.State -eq 'Stopped') {continue}
+        if ($svc.PathName.Trim() -ine (Get-ExpectedCommand $name) -or $svc.StartMode -ne 'Manual') {throw "服务身份改变 $name"}
+        Stop-Service -Name $name -ErrorAction Stop
+    }
+    Assert-ServiceState
+    $clients=@(Get-BlockingClients)
+    if (!$clients.Count) {return}
+    $proc=$clients[0]
+    if ($clients.Count -ne 1 -or $proc.ProcessName -ne 'XiaomiHost' -or $proc.Path -ine $path) {throw '请先退出互联客户端和宿主'}
+    # Pin the process handle across the grace period and identity checks.
+    $null=$proc.Handle
+    if ($proc.WaitForExit(3000)) {return}
+    Assert-PlainPath $path
+    $record=@($inventory.Files | Where-Object Name -eq 'XiaomiHost.exe')
+    if ($record.Count -ne 1 -or (Get-FileHash -LiteralPath $path).Hash -ne $record[0].Hash) {throw '宿主与安装清单不符，未结束进程'}
+    Assert-XiaomiSignature $path
+    Assert-ServiceState
+    $current=@(Get-BlockingClients)
+    if (!$current.Count) {return}
+    if ($current.Count -ne 1 -or $current[0].Id -ne $proc.Id -or $current[0].StartTime -ne $proc.StartTime -or $current[0].Path -ine $path) {throw '宿主或客户端已变化，请重试'}
+    $proc.Kill()
+    if (!$proc.WaitForExit(5000)) {throw '自管宿主仍在运行'}
+}
+function Assert-Available {
+    if ($Action -eq 'Uninstall' -and $inventory) {Stop-UninstallClients}
+    $clients=@(Get-BlockingClients)
+    if ($Action -ne 'Uninstall' -and $inventory -and $clients.Count -eq 1 -and $clients[0].ProcessName -eq 'XiaomiHost' -and
         $clients[0].Path -ieq (Join-Path $root 'XiaomiHost.exe')) {
         # The service may have stopped before its child finished exiting. Never kill it.
         Write-Verbose '正在等待本程序的 XiaomiHost 退出'
@@ -246,11 +281,14 @@ function Assert-Available {
         }
     }
     if ($clients) {throw "请先退出互联客户端和宿主：$(($clients.ProcessName | Sort-Object -Unique) -join '、')"}
+    Assert-ServiceState
+}
+function Assert-ServiceState([switch]$AllowRunning) {
     foreach ($name in $spec.Keys) {
         $svc=Get-Registration $name
         if (!$svc) {continue}
         if (!$inventory -or $svc.PathName.Trim() -ine (Get-ExpectedCommand $name)) {throw "服务 $name 已由其他安装占用，未接管"}
-        if ($svc.State -ne 'Stopped' -or $svc.StartMode -ne 'Manual') {throw "服务 $name 尚未停止或配置已改变，未修改"}
+        if (($svc.State -ne 'Stopped' -and !($AllowRunning -and $svc.State -eq 'Running')) -or $svc.StartMode -ne 'Manual') {throw "服务 $name 尚未停止或配置已改变，未修改"}
         $service=Get-Service -Name $name
         try {
             if ($service.DependentServices.Count) {throw "$name 存在依赖服务，未修改"}
@@ -396,7 +434,9 @@ function Test-PayloadTransaction {
     $services=@{}
     $failAt='micont_service'
     function Get-Registration([string]$Name) { return $services[$Name] }
-    function Get-Process { return $mockClient }
+    function Get-Process { if (!$mockState.Killed) { return $mockClient } }
+    function Assert-XiaomiSignature([string]$Path) { if ($Path -ne (Join-Path $root 'XiaomiHost.exe')) {throw 'wrong host'} }
+    function Stop-Service([string]$Name) { $services[$Name].State='Stopped' }
     $mockClient=$null
     $mockState=@{Maf=$false}
     function Ensure-MafRegistration { $mockState.Maf=$true }
@@ -414,6 +454,7 @@ function Test-PayloadTransaction {
     function New-MockFiles([string]$v) {
         [void][IO.Directory]::CreateDirectory($payload)
         [IO.File]::WriteAllText((Join-Path $payload 'host.bin'),$v)
+        [IO.File]::WriteAllText((Join-Path $payload 'XiaomiHost.exe'),$v)
         Write-Inventory $payload
     }
     function Assert-Mock([bool]$ok,[string]$message) {if (!$ok){throw $message}}
@@ -426,9 +467,23 @@ function Test-PayloadTransaction {
         Assert-Mock ($services.Count -eq 6) 'registration count'
         Assert-Mock $mockState.Maf 'MAFSvr AppID missing'
         $inventory=Get-Content -LiteralPath (Join-Path $root $marker) -Raw -Encoding UTF8 | ConvertFrom-Json
-        $mockClient=[pscustomobject]@{ProcessName='XiaomiHost';Path=(Join-Path $root 'XiaomiHost.exe')}
-        $mockClient | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {return $false}
+        $mockClient=[pscustomobject]@{ProcessName='XiaomiHost';Path=(Join-Path $root 'XiaomiHost.exe');Id=42;StartTime=[datetime]::Now;Handle=1}
+        $mockClient | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {return [bool]$mockState.Killed}
+        $mockClient | Add-Member -MemberType ScriptMethod -Name Kill -Value {$mockState.Killed=$true}
         try {Assert-Available;throw 'busy host allowed'} catch {if ($_.Exception.Message -notlike '*仍在运行*'){throw}}
+        $Action='Uninstall'
+        $owned=$mockClient
+        $mockClient=@($owned,[pscustomobject]@{ProcessName='XiaomiPCManager'})
+        try {Assert-Available;throw 'other client allowed'} catch {if ($_.Exception.Message -notlike '*退出互联客户端*'){throw}}
+        $mockClient=$owned
+        [IO.File]::WriteAllText($owned.Path,'modified')
+        try {Assert-Available;throw 'modified host allowed'} catch {if ($_.Exception.Message -notlike '*清单*'){throw}}
+        Assert-Mock (!$mockState.Killed) 'unsafe host termination'
+        [IO.File]::WriteAllText($owned.Path,'v1')
+        $services.XiaomiService.State='Running'
+        Assert-Available
+        Assert-Mock ($mockState.Killed -and $services.XiaomiService.State -eq 'Stopped') 'orphan not released'
+        $Action='SelfTest'
         $mockClient=$null
         Assert-Available
         $services.MAFSvr.PathName='foreign'

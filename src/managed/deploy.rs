@@ -224,6 +224,7 @@ pub enum Task {
     Install,
     Repair,
     Uninstall,
+    FullUninstall,
 }
 impl Task {
     pub fn label(self) -> &'static str {
@@ -235,15 +236,19 @@ impl Task {
             Self::Install => "安装运行时",
             Self::Repair => "修复运行时",
             Self::Uninstall => "卸载运行时",
+            Self::FullUninstall => "卸载 MiConnect",
         }
     }
     fn changes(self) -> bool {
-        matches!(self, Self::Install | Self::Repair | Self::Uninstall)
+        matches!(
+            self,
+            Self::Install | Self::Repair | Self::Uninstall | Self::FullUninstall
+        )
     }
     pub fn allowed(self, mode: Mode) -> bool {
         match self {
             Self::Install => mode == Mode::Fresh,
-            Self::Repair | Self::Uninstall => mode == Mode::Owned,
+            Self::Repair | Self::Uninstall | Self::FullUninstall => mode == Mode::Owned,
             _ => true,
         }
     }
@@ -359,14 +364,14 @@ pub fn run(task: Task, package: Option<&Path>, account: bool) -> Result<String> 
     ensure!(code == 0, "维护未完成，详情见管理员窗口");
     let state = inspect();
     ensure!(
-        if task == Task::Uninstall {
+        if matches!(task, Task::Uninstall | Task::FullUninstall) {
             state.registered == 0 && state.mode == Mode::Fresh
         } else {
             state.mode == Mode::Owned && state.ready
         },
         "服务或文件复查未通过，请检查运行时"
     );
-    Ok(if task == Task::Uninstall {
+    Ok(if matches!(task, Task::Uninstall | Task::FullUninstall) {
         "已移除自管运行时。用户文件、下载缓存和历史备份已保留。"
     } else {
         "运行时已部署。关闭此窗口后，双击程序即可启动。"
@@ -383,6 +388,7 @@ pub fn apply(args: &[String]) -> Result<()> {
         "Install" => Task::Install,
         "Repair" => Task::Repair,
         "Uninstall" => Task::Uninstall,
+        "FullUninstall" => Task::FullUninstall,
         _ => bail!("未知维护操作"),
     };
     let pid = args[3].parse()?;
@@ -397,10 +403,18 @@ pub fn apply(args: &[String]) -> Result<()> {
         Some(path)
     };
     ensure!(
-        path.is_some() == (task != Task::Uninstall),
+        path.is_some() == matches!(task, Task::Install | Task::Repair),
         "维护操作与安装包参数不匹配"
     );
+    let full_detail;
     let detail = match task {
+        Task::FullUninstall => {
+            full_detail = format!(
+                "将停止并注销共享的自管服务，结束残留的自管宿主，清理清单中未修改的文件。其他副本将无法使用该运行时。\n同时移除当前用户的程序入口及以下程序：\n{}\n保留个人文件、账号、缓存、备份和外部服务。",
+                std::env::current_exe()?.display()
+            );
+            &full_detail
+        }
         Task::Uninstall => {
             "将注销本程序管理的服务并删除清单中未修改的文件。保留外部服务、用户数据和历史备份。"
         }
@@ -408,7 +422,7 @@ pub fn apply(args: &[String]) -> Result<()> {
         _ if account => "将安装六项手动服务和可选的 MiService 账号服务。",
         _ => "将安装六项手动服务，不安装驱动或账号组件。",
     };
-    let source = if task == Task::Uninstall {
+    let source = if matches!(task, Task::Uninstall | Task::FullUninstall) {
         String::new()
     } else {
         format!(
@@ -423,6 +437,11 @@ pub fn apply(args: &[String]) -> Result<()> {
         .set_buttons(rfd::MessageButtons::YesNo)
         .show();
     ensure!(confirmed == rfd::MessageDialogResult::Yes, "已取消维护");
+    ensure!(!event_signaled(_owner.0), "维护窗口已退出");
+    if task == Task::FullUninstall {
+        execute(Task::Uninstall, None, false, pid)?;
+        return Ok(());
+    }
     let message = execute(task, path.as_deref(), account, pid)?;
     rfd::MessageDialog::new()
         .set_title(task.label())
@@ -493,7 +512,12 @@ mod tests {
         assert_eq!(classify(&paths, false, true), Mode::Conflict);
         paths[1] = None;
         assert_eq!(classify(&paths, true, true), Mode::Owned);
-        for t in [Task::Install, Task::Repair, Task::Uninstall] {
+        for t in [
+            Task::Install,
+            Task::Repair,
+            Task::Uninstall,
+            Task::FullUninstall,
+        ] {
             assert!(!t.allowed(Mode::External) && !t.allowed(Mode::Conflict));
         }
     }
