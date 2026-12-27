@@ -98,6 +98,7 @@ pub(super) fn handle(args: &[String]) -> bool {
                         })
                         .filter(|p| p.is_file()),
                     notes: deploy::dependency_notes(),
+                    download_ticket: None,
                     busy: None,
                     message: String::new(),
                     failed: false,
@@ -117,9 +118,7 @@ pub(super) fn handle(args: &[String]) -> bool {
             .detach();
         });
     if launch.get() {
-        if let Err(e) =
-            std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn())
-        {
+        if let Err(e) = managed::relaunch(None) {
             managed::show_error(&format!("无法启动 MiConnect：{e}"));
         }
     }
@@ -132,6 +131,7 @@ struct Setup {
     package: Option<PathBuf>,
     notes: Vec<String>,
     busy: Option<Task>,
+    download_ticket: Option<tempfile::NamedTempFile>,
     failed: bool,
     message: String,
 }
@@ -182,6 +182,23 @@ impl Setup {
         if self.busy.is_some() {
             return;
         }
+        let ticket = if task == Task::Download {
+            match tempfile::NamedTempFile::new() {
+                Ok(file) => {
+                    let path = file.path().to_owned();
+                    self.download_ticket = Some(file);
+                    Some(path)
+                }
+                Err(e) => {
+                    self.failed = true;
+                    self.message = format!("无法准备下载，请检查临时目录：{e}");
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         self.busy = Some(task);
         self.failed = false;
         self.message.clear();
@@ -189,8 +206,11 @@ impl Setup {
         let package = self.package.clone();
         let account = matches!(self.state.account, Account::Missing | Account::Managed);
         let (tx, rx) = async_channel::bounded(1);
+        let (progress, updates) = async_channel::bounded(1);
         thread::spawn(move || {
-            let result = if task == Task::FullUninstall {
+            let result = if let Some(ticket) = ticket {
+                deploy::download(&ticket, progress).map(Some)
+            } else if task == Task::FullUninstall {
                 uninstall::run().map(|removed| (!removed).then(|| "已取消卸载。".to_string()))
             } else {
                 deploy::run(task, package.as_deref(), account).map(Some)
@@ -201,12 +221,30 @@ impl Setup {
             let _ = tx.send_blocking(result);
         });
         cx.spawn_in(w, async move |this, cx| {
+            while let Ok(status) = updates.recv().await {
+                let _ = this.update_in(cx, |s, _, cx| {
+                    if s.download_ticket.is_some() {
+                        s.message = status;
+                        cx.notify();
+                    }
+                });
+            }
             let result = rx
                 .recv()
                 .await
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("维护进程意外退出")));
             let _ = this.update_in(cx, |s, w, cx| {
                 s.busy = None;
+                if task == Task::Download && s.download_ticket.take().is_none() {
+                    s.message = if result.is_ok() {
+                        "已取消后续操作。下载已完成，安装包已缓存。"
+                    } else {
+                        "已取消下载，未继续安装或修复。"
+                    }
+                    .into();
+                    cx.notify();
+                    return;
+                }
                 s.failed = result.as_ref().is_err_and(|e| !deploy::cancelled(e));
                 s.message = match result {
                     Ok(None) => {
@@ -361,6 +399,15 @@ impl Render for Setup {
                     .child(hint),
             );
         if let Some(task) = self.busy {
+            if task == Task::Download {
+                return root.child(card().child(heading(task.label()))
+                    .child(if self.message.is_empty() { "正在连接小米服务器，安装包约 770 MiB。".to_string() } else { self.message.clone() })
+                    .when(self.download_ticket.is_some(), |d| d.child(row().child(control("取消下载").id("cancel-download").on_click(cx.listener(|s,_,_,cx| {
+                        s.download_ticket = None;
+                        s.message = "正在取消，等待当前网络请求或校验结束。不会继续安装或修复。".into();
+                        cx.notify();
+                    }))))));
+            }
             return root.child(card().child(heading(task.label())).child(match task {
                 Task::Verify => {
                     "正在隔离解包、校验签名并生成文件清单。可能需要几分钟，请勿关闭窗口。"
@@ -371,7 +418,6 @@ impl Render for Setup {
                 Task::Install | Task::Repair | Task::Uninstall => {
                     "请核对管理员授权及操作确认窗口，完成前请勿关闭程序。"
                 }
-                Task::Download => "正在从小米服务器下载约 770 MiB 并核验安装包。",
                 _ => "正在检查服务与安装记录，请稍候。",
             }));
         }

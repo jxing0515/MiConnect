@@ -382,7 +382,42 @@ try {
   & $maintenance -Action $env:XC_TASK -Package $env:XC_PACKAGE -Account:($env:XC_ACCOUNT -eq '1') -MaintenancePids ([int[]]($env:XC_PIDS -split ',')) -Extractor $env:XC_EXTRACTOR -Confirm:$false
 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
 "#;
-fn execute(task: Task, package: Option<&Path>, account: bool, parent: u32) -> Result<String> {
+fn download_status(line: &str) -> Option<String> {
+    if line == "XC_VERIFY" {
+        return Some("下载完成，正在校验签名和版本…".into());
+    }
+    let (bytes, total) = line.strip_prefix("XC_BYTES ")?.split_once(' ')?;
+    let bytes = bytes.parse::<u64>().ok()?;
+    let total = total.parse::<i64>().ok()?;
+    let mib = bytes as f64 / 1048576.;
+    Some(if total > 0 {
+        format!(
+            "已下载 {mib:.1} / {:.1} MiB · {:.0}%",
+            total as f64 / 1048576.,
+            100. * bytes as f64 / total as f64
+        )
+    } else {
+        format!("已下载 {mib:.1} MiB")
+    })
+}
+
+pub fn download(ticket: &Path, progress: async_channel::Sender<String>) -> Result<String> {
+    execute(
+        Task::Download,
+        None,
+        false,
+        std::process::id(),
+        Some((ticket, progress)),
+    )
+}
+
+fn execute(
+    task: Task,
+    package: Option<&Path>,
+    account: bool,
+    parent: u32,
+    download: Option<(&Path, async_channel::Sender<String>)>,
+) -> Result<String> {
     let mut cmd = Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
     cmd.current_dir(r"C:\Windows\System32")
         .creation_flags(0x08000000)
@@ -399,13 +434,39 @@ fn execute(task: Task, package: Option<&Path>, account: bool, parent: u32) -> Re
         "PSModulePath",
         r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules",
     );
+    cmd.env_remove("XC_DOWNLOAD_TICKET");
+    if let Some((ticket, _)) = &download {
+        cmd.env("XC_DOWNLOAD_TICKET", ticket);
+    }
     let mut child = cmd.spawn().context("无法打开 Windows PowerShell 5.1")?;
     let written = child
         .stdin
         .take()
         .context("缺少维护输入管道")?
         .write_all(SCRIPT.as_bytes());
-    let output = child.wait_with_output()?;
+    let output = if let Some((_, progress)) = download {
+        use std::io::BufRead;
+        let stdout = child.stdout.take().context("缺少下载输出管道")?;
+        let reader = std::thread::spawn(move || -> io::Result<Vec<u8>> {
+            let mut text = Vec::new();
+            for line in io::BufReader::new(stdout).lines() {
+                let line = line?;
+                if let Some(status) = download_status(&line) {
+                    let _ = progress.force_send(status);
+                } else {
+                    writeln!(text, "{line}")?;
+                }
+            }
+            Ok(text)
+        });
+        let mut output = child.wait_with_output()?;
+        output.stdout = reader
+            .join()
+            .map_err(|_| anyhow::anyhow!("下载进度读取异常"))??;
+        output
+    } else {
+        child.wait_with_output()?
+    };
     let msg = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if !output.status.success() {
         bail!(
@@ -471,7 +532,7 @@ pub fn run(task: Task, package: Option<&Path>, account: bool) -> Result<String> 
     }
     let package = resolved.as_deref();
     if !task.changes() {
-        return execute(task, package, account, pid);
+        return execute(task, package, account, pid, None);
     }
     ensure!(task.allowed(inspect().mode), "部署状态已变化，请重新检查");
     let data = match package {
@@ -588,16 +649,29 @@ pub fn apply(args: &[String]) -> Result<()> {
     }
     ensure!(!event_signaled(_owner.0), "维护窗口已退出");
     if task == Task::FullUninstall {
-        execute(Task::Uninstall, None, false, pid)?;
+        execute(Task::Uninstall, None, false, pid, None)?;
         return Ok(());
     }
-    execute(task, path.as_deref(), account, pid)?;
+    execute(task, path.as_deref(), account, pid, None)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn download_progress_preserves_messages_and_handles_unknown_size() {
+        assert_eq!(
+            download_status("XC_BYTES 1048576 4194304").unwrap(),
+            "已下载 1.0 / 4.0 MiB · 25%"
+        );
+        assert_eq!(
+            download_status("XC_BYTES 1048576 -1").unwrap(),
+            "已下载 1.0 MiB"
+        );
+        assert!(download_status("已缓存").is_none());
+        assert!(download_status("XC_VERIFY").unwrap().contains("校验"));
+    }
     #[test]
     fn cancellation_does_not_hide_failures() {
         assert!(cancelled(

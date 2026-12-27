@@ -98,6 +98,24 @@ function Publish-Package([string]$part,[string]$cache) {
     } else { [IO.File]::Move($part,$cache) }
     Write-Output "已缓存经验证的原厂安装包 $cache"
 }
+function Copy-Download($inputStream,$output,[long]$total,[string]$ticket) {
+    $buf=New-Object byte[] 1048576
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    while (($n=$inputStream.Read($buf,0,$buf.Length)) -gt 0) {
+        if ($output.Length+$n -gt 2GB) {throw '安装包超过限制'}
+        $output.Write($buf,0,$n)
+        if ($ticket -and ($output.Length -eq $n -or $clock.ElapsedMilliseconds -ge 250)) {
+            if (![IO.File]::Exists($ticket)) {throw '已取消下载'}
+            [Console]::WriteLine("XC_BYTES $($output.Length) $total")
+            $clock.Restart()
+        }
+    }
+    if ($total -ge 0 -and $output.Length -ne $total) {throw '下载不完整，请重新下载原厂包。'}
+    if ($ticket) {
+        if (![IO.File]::Exists($ticket)) {throw '已取消下载'}
+        [Console]::WriteLine('XC_VERIFY')
+    }
+}
 function Save-Package {
     $dir=Split-Path -Parent $cache
     Assert-PlainPath $dir
@@ -105,17 +123,15 @@ function Save-Package {
     $part=Join-Path $dir ([guid]::NewGuid().ToString('N')+'.exe')
     $request=[Net.HttpWebRequest]::Create($url)
     $request.AllowAutoRedirect=$false
+    $request.Timeout=30000
+    $request.ReadWriteTimeout=30000
     $response=$request.GetResponse()
     try {
         if ([int]$response.StatusCode -ne 200 -or $response.ContentLength -gt 2GB) {throw '下载响应异常'}
         $inputStream=$response.GetResponseStream()
         $output=[IO.File]::Open($part,'CreateNew','Write','None')
         try {
-            $buf=New-Object byte[] 1048576
-            while (($n=$inputStream.Read($buf,0,$buf.Length)) -gt 0) {
-                if ($output.Length+$n -gt 2GB) {throw '安装包超过限制'}
-                $output.Write($buf,0,$n)
-            }
+            Copy-Download $inputStream $output $response.ContentLength $env:XC_DOWNLOAD_TICKET
         } finally { $output.Dispose(); $inputStream.Dispose() }
         Publish-Package $part $cache
     } finally {
@@ -490,6 +506,16 @@ function Test-PayloadTransaction {
             [void][IO.Directory]::CreateDirectory($base)
             $cache=Join-Path $base 'cached.exe'
             $part=Join-Path $base 'download.exe'
+            $stream=[IO.MemoryStream]::new([byte[]](1,2,3))
+            $dest=[IO.MemoryStream]::new()
+            try {
+                try {Copy-Download $stream $dest 3 $part;throw 'cancel ignored'} catch {if ($_.Exception.Message -ne '已取消下载') {throw}}
+                try {Copy-Download $stream $dest 4 '';throw 'truncation ignored'} catch {if ($_.Exception.Message -notlike '下载不完整*') {throw}}
+                $stream.Position=0
+                $dest.SetLength(0)
+                Copy-Download $stream $dest -1 ''
+                Assert-Mock ($dest.Length -eq 3) 'unknown-length download failed'
+            } finally { $stream.Dispose(); $dest.Dispose() }
             function Assert-XiaomiSignature($path) {if ([IO.File]::ReadAllText($path) -eq 'broken') {throw 'bad signature'}}
             function Read-Container($path) {if ([IO.File]::ReadAllText($path) -ne 'verified') {throw 'wrong version'}}
             [IO.File]::WriteAllText($cache,'broken')

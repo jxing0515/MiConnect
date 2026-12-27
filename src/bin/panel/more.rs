@@ -123,7 +123,7 @@ impl Panel {
 
     fn apply_setting(&mut self, request: MoreRequest, cx: &mut Context<Self>) {
         if self.cmd.try_send(Action::More(request)).is_err() {
-            self.view.more.note = "互联已断开，设置未保存".into();
+            self.view.more.note = "互联已断开，操作未提交".into();
             cx.notify();
         }
     }
@@ -164,7 +164,7 @@ impl Panel {
                             .child(button("确认").id("more-yes").on_click(cx.listener(
                                 |p, _, _, cx| {
                                     if let Some((_, request)) = p.selection.more_confirm.take() {
-                                        let _ = p.cmd.try_send(Action::More(request));
+                                        p.apply_setting(request, cx);
                                         cx.notify();
                                     }
                                 },
@@ -899,7 +899,11 @@ impl Panel {
                         }
                         use session::shortcuts::{ACTIONS, MOUSE, label};
                         for (id, title) in ACTIONS {
-                            let Some(Some(old)) = state.settings.shortcuts.get(&id) else {
+                            let Some(value) = state.settings.shortcuts.get(&id) else {
+                                body = body.child(note(format!("{title} · 正在读取…")));
+                                continue;
+                            };
+                            let Some(old) = value else {
                                 body = body.child(note(format!("{title} · 快捷键不可用")));
                                 continue;
                             };

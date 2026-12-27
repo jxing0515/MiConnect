@@ -57,6 +57,7 @@ use std::path::PathBuf;
 
 const NEARBY: &str = "smartshare.midrop.getCachedDeviceList";
 const STATUS: &str = "smartshare.midrop.task.status.get";
+const CANCEL_PENDING: &str = "已提交取消请求，等待任务状态更新";
 const DISCOVERY_STATUS: &str = "smartshare.midrop.getDeviceDiscoveryStatus";
 const DOWNLOAD_FOLDER: &str = "smartshare.midrop.getDownloadFolder";
 const SHOW: &str = "smartshare.relayBox.clipboardSync.showClipboardList";
@@ -419,6 +420,16 @@ fn clips(v: &Value) -> Vec<Clip> {
         })
         .collect()
 }
+fn task_state(row: &Value) -> usize {
+    text(&row["state"])
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(99)
+}
+
+fn active_task(state: usize, id: Option<&TransferId>) -> bool {
+    state <= 5 && !(state == 2 && id.is_some_and(|id| id.direction == Some(1)))
+}
+
 fn task_rows(status: &Value, progress: &Value) -> Vec<TransferTask> {
     let labels = [
         "排队中",
@@ -442,9 +453,7 @@ fn task_rows(status: &Value, progress: &Value) -> Vec<TransferTask> {
         .filter(|s| s["event"] != "taskArrived")
         .take(30)
         .map(|s| {
-            let state = text(&s["state"])
-                .and_then(|n| n.parse::<usize>().ok())
-                .unwrap_or(99);
+            let state = task_state(s);
             let label = labels.get(state).unwrap_or(&"状态未知");
             let id = TransferId::parse(s);
             let name = s["task"]["deviceName"].as_str().unwrap_or("互传任务");
@@ -457,8 +466,7 @@ fn task_rows(status: &Value, progress: &Value) -> Vec<TransferTask> {
             if let Some(id) = &id {
                 row.push_str(&format!(" · 任务 {}", id.task));
             }
-            let active = state <= 5
-                && !(state == 2 && id.as_ref().is_some_and(|id| id.direction == Some(1)));
+            let active = active_task(state, id.as_ref());
             let progress = if state <= 5 {
                 progress["progresses"]
                     .as_array()
@@ -955,12 +963,22 @@ async fn fetch_tasks(pid: Option<u32>, tx: &watch::Sender<Cache>) {
                     .as_ref()
                     .is_none_or(|id| !t.hidden_tasks.contains(id))
         });
+        let mut expired = false;
         t.cancelling.retain(|id, time| {
-            time.elapsed() < Duration::from_secs(15)
-                && tasks
-                    .iter()
-                    .any(|task| task.active && task.id.as_ref() == Some(id))
+            let active = tasks
+                .iter()
+                .any(|task| task.active && task.id.as_ref() == Some(id));
+            let pending = time.elapsed() < Duration::from_secs(15);
+            expired |= active && !pending;
+            active && pending
         });
+        if t.share_note == CANCEL_PENDING && t.cancelling.is_empty() {
+            t.share_note = if expired {
+                "未确认取消，请核对任务状态后重试".into()
+            } else {
+                String::new()
+            };
+        }
         for task in &mut tasks {
             if progress_revision != t.progress_revision
                 && task.active
@@ -1097,16 +1115,23 @@ async fn cancel_task(pid: Option<u32>, tx: &watch::Sender<Cache>, selected: Tran
         return;
     }
     let fresh = rpc(pid, STATUS, json!({})).await;
-    let matching = fresh
-        .ok()
-        .map(|v| {
-            task_rows(&v, &Value::Null)
-                .into_iter()
-                .filter(|t| t.can_cancel() && t.id.as_ref() == Some(&id))
-                .count()
-        })
-        .unwrap_or(0);
-    if matching != 1 || !current(&tx.borrow()) {
+    // cancelTask only accepts deviceId and taskId; check all rows, not just the visible 30.
+    let unique = fresh.is_ok_and(|v| {
+        let mut candidates = v["statuses"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| {
+                let key = TransferId::parse(row)?;
+                let state = task_state(row);
+                (key.device == id.device && key.task == id.task && !(6..=12).contains(&state))
+                    .then_some((row, key, state))
+            });
+        candidates.next().is_some_and(|(row, key, state)| {
+            key == id && row["event"] != "taskArrived" && active_task(state, Some(&key))
+        }) && candidates.next().is_none()
+    });
+    if !unique || !current(&tx.borrow()) {
         tx.send_modify(|c| c.tools.share_note = "任务已变化或无法核实，未发送取消请求".into());
         fetch_tasks(pid, tx).await;
         return;
@@ -1131,7 +1156,7 @@ async fn cancel_task(pid: Option<u32>, tx: &watch::Sender<Cache>, selected: Tran
         c.transfer_inflight = false;
         c.transfer_uncertain |= !confirmed;
         c.tools.share_note = if confirmed {
-            "已提交取消请求，等待任务状态更新"
+            CANCEL_PENDING
         } else {
             "取消结果未确认，请核对任务状态"
         }
@@ -1893,6 +1918,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancel_rejects_ambiguous_wire_id_beyond_visible_rows() {
+        let tx = context();
+        let mut rows =
+            vec![json!({"deviceId":22,"taskId":18,"type":0,"state":5,"task":{"nounce":1}})];
+        rows.resize(30, json!({"state":12}));
+        rows.push(json!({"deviceId":"22","taskId":18,"type":1,"state":4,"task":{"nounce":2}}));
+        TASK_STATUS.with_borrow_mut(|v| *v = Some(json!({"statuses":rows})));
+        handle(Some(7), &tx, Request::Share).await;
+        let selected = tx.borrow().tools.tasks[0].clone();
+        handle(Some(7), &tx, Request::Cancel(selected)).await;
+        assert!(calls("smartshare.midrop.cancelTask").is_empty());
+    }
+
+    #[tokio::test]
     async fn cancel_requires_fresh_active_identity_and_is_not_repeated() {
         let tx = context();
         let status = |nonce, state| json!({"statuses":[{"deviceId":22,"taskId":18,"type":0,"state":state,"task":{"nounce":nonce,"deviceName":"手机"}}]});
@@ -1915,6 +1954,7 @@ mod tests {
         tick(Some(7), &tx).await;
         assert!(!tx.borrow().tools.tasks[0].active);
         assert!(!tx.borrow().tools.tasks[0].cancelling);
+        assert!(!tx.borrow().tools.share_note.contains("等待任务状态更新"));
     }
 
     #[tokio::test]

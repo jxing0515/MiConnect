@@ -65,16 +65,24 @@ async fn get(owner: Option<u32>, state: u8) -> Result<String> {
     let key = keys.join("+");
     Ok(if key == "--" { String::new() } else { key })
 }
-pub(super) async fn read(owner: Option<u32>, tx: &watch::Sender<Cache>, group: Option<bool>) {
+pub(super) async fn read(
+    owner: Option<u32>,
+    tx: &watch::Sender<Cache>,
+    clipboard: bool,
+) -> Result<()> {
+    let mut complete = true;
     for (state, _) in ACTIONS {
-        if group.is_some_and(|clipboard| clipboard != (state == 10)) {
+        if clipboard != (state == 10) {
             continue;
         }
         let value = get(owner, state).await.ok();
+        complete &= value.is_some();
         tx.send_modify(|c| {
             c.more.settings.shortcuts.insert(state, value);
         });
     }
+    ensure!(complete, "部分快捷键未能读取，请刷新后核对");
+    Ok(())
 }
 pub(super) async fn set(
     owner: Option<u32>,

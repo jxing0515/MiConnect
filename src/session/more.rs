@@ -390,9 +390,15 @@ async fn handle(owner: Option<u32>, tx: &watch::Sender<Cache>, request: MoreRequ
         MoreRequest::Account(action) => account::action(owner, tx, action).await,
         MoreRequest::ReadSystem => settings::read_system(owner, tx).await,
         MoreRequest::ReadShortcuts => {
-            tx.send_modify(|c| c.more.settings.conflict = None);
-            shortcuts::read(owner, tx, None).await;
-            Ok(())
+            tx.send_modify(|c| {
+                c.more.settings.conflict = None;
+                c.more.settings.shortcuts.clear();
+            });
+            let (desktop, clipboard) = tokio::join!(
+                shortcuts::read(owner, tx, false),
+                shortcuts::read(owner, tx, true)
+            );
+            desktop.and(clipboard)
         }
         MoreRequest::ReadRadio => {
             settings::read_radio(owner, tx).await;

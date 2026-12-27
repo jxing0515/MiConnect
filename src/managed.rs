@@ -981,6 +981,55 @@ pub fn is_bare_invocation(raw: &[OsString]) -> bool {
         || (raw.len() == 3 && raw[1] == "--managed-check-pages" && !raw[2].is_empty())
 }
 
+const HANDOFF: &str = "MICONNECT_WAIT_PARENT";
+
+pub fn relaunch(flag: Option<&str>) -> Result<()> {
+    let pid = std::process::id();
+    std::process::Command::new(std::env::current_exe()?)
+        .args(flag)
+        .env(HANDOFF, format!("{pid}:{}", process_created(pid)?))
+        .spawn()?;
+    Ok(())
+}
+
+fn handoff_parent(value: &str, parent: u32) -> Option<u64> {
+    let (pid, start) = value.split_once(':')?;
+    if parent == 0 || pid.parse::<u32>().ok()? != parent {
+        return None;
+    }
+    start.parse().ok()
+}
+
+pub fn wait_for_relaunch() -> Result<()> {
+    let Ok(value) = std::env::var(HANDOFF) else {
+        return Ok(());
+    };
+    let own = std::process::id();
+    let Some((_, parent, _)) = snapshot_processes()?
+        .into_iter()
+        .find(|(pid, _, _)| *pid == own)
+    else {
+        return Ok(());
+    };
+    if let Some(start) = handoff_parent(&value, parent)
+        && let Ok(owner) = open_owner(parent, start)
+    {
+        ensure!(
+            unsafe { WaitForSingleObject(owner.0, 10000) } == WAIT_OBJECT,
+            "上一窗口尚未退出，请稍后重试。"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn handoff_only_waits_for_the_direct_parent() {
+    assert_eq!(handoff_parent("42:123", 42), Some(123));
+    assert_eq!(handoff_parent("42:123", 7), None);
+    assert_eq!(handoff_parent("42:bad", 42), None);
+    assert_eq!(handoff_parent("0:0", 0), None);
+}
+
 fn open_owner(pid: u32, expected_start: u64) -> Result<RawHandle> {
     let handle = unsafe { OpenProcess(SYNCHRONIZE_ACCESS | PROCESS_QUERY_LIMITED, 0, pid) };
     if handle.is_null() {

@@ -665,13 +665,13 @@ pub(super) async fn reset_shortcuts(
         "smartshare.desktop.resetShortcuts"
     };
     rpc(owner, method, json!({})).await?;
-    shortcuts::read(owner, tx, Some(clipboard)).await;
+    shortcuts::read(owner, tx, clipboard).await?;
     note(
         tx,
         if clipboard {
-            "已恢复剪贴板默认快捷键"
+            "已请求恢复剪贴板默认快捷键，请核对当前快捷键"
         } else {
-            "已恢复妙享桌面默认快捷键"
+            "已请求恢复妙享桌面默认快捷键，请核对当前快捷键"
         },
     );
     Ok(())
@@ -824,6 +824,16 @@ mod tests {
             "smartshare.hwRadio.event.stateChange",
             &json!({"subscribed":true,"type":"1","state":0})
         ));
+    }
+
+    #[tokio::test]
+    async fn shortcut_reset_does_not_claim_success_without_readback() {
+        let (tx, _) = watch::channel(Cache::default());
+        assert!(reset_shortcuts(Some(7), &tx, true).await.is_err());
+        let cache = tx.borrow();
+        assert_eq!(cache.more.settings.shortcuts.get(&10), Some(&None));
+        assert!(!cache.more.settings.shortcuts.contains_key(&1));
+        assert!(!cache.more.note.contains("已恢复"));
     }
 
     #[tokio::test]

@@ -417,6 +417,13 @@ fn main() {
     if managed::is_helper_invocation(&args) {
         std::process::exit(managed::helper_main(&args));
     }
+    if (args.len() == 1
+        || (args.len() == 2 && matches!(args[1].as_str(), "--setup" | "--uninstall")))
+        && let Err(error) = managed::wait_for_relaunch()
+    {
+        managed::show_error(&format!("无法切换窗口：{error:#}"));
+        std::process::exit(1);
+    }
     if setup::handle(&args) {
         return;
     }
@@ -1040,9 +1047,7 @@ fn main() {
         });
     drop(managed_guard);
     if let Some(flag) = maintenance.get() {
-        if let Err(err) = std::env::current_exe()
-            .and_then(|exe| std::process::Command::new(exe).arg(flag).spawn())
-        {
+        if let Err(err) = managed::relaunch(Some(flag)) {
             managed::show_error(&format!("无法打开部署窗口：{err}"));
         }
     }
