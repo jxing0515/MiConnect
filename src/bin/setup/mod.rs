@@ -1,6 +1,6 @@
 use super::*;
 use gpui::rgba;
-use managed::deploy::{self, Mode, Task};
+use managed::deploy::{self, Account, Mode, Task};
 mod uninstall;
 
 pub(super) fn handle(args: &[String]) -> bool {
@@ -88,7 +88,7 @@ pub(super) fn handle(args: &[String]) -> bool {
                                 .map(|dir| dir.join("XiaomiPCManager_6.0.2.47.exe"))
                         })
                         .filter(|p| p.is_file()),
-                    account: false,
+                    notes: deploy::dependency_notes(),
                     busy: None,
                     message: String::new(),
                     failed: false,
@@ -113,7 +113,7 @@ pub(super) fn handle(args: &[String]) -> bool {
 struct Setup {
     state: deploy::State,
     package: Option<PathBuf>,
-    account: bool,
+    notes: Vec<String>,
     busy: Option<Task>,
     failed: bool,
     message: String,
@@ -144,7 +144,7 @@ impl Setup {
         self.message.clear();
         cx.notify();
         let package = self.package.clone();
-        let account = self.account;
+        let account = matches!(self.state.account, Account::Missing | Account::Managed);
         let (tx, rx) = async_channel::bounded(1);
         thread::spawn(move || {
             let result = deploy::run(task, package.as_deref(), account);
@@ -175,6 +175,7 @@ impl Setup {
                     Err(e) => format!("{e:#}"),
                 };
                 s.state = deploy::inspect();
+                s.notes = deploy::dependency_notes();
                 w.activate_window();
                 cx.notify();
             });
@@ -222,7 +223,7 @@ impl Render for Setup {
         let (title, hint) = match self.state.mode {
             Mode::Fresh => (
                 "尚未安装互联运行时",
-                "下载或选择小米电脑管家安装包，安装设备互联所需的后台服务。安装不包含硬件驱动。",
+                "下载或选择小米电脑管家安装包。驱动和 .NET 仅检测，不自动安装。",
             ),
             Mode::Owned if self.state.store_blocked => (
                 "旧版运行时需要更新",
@@ -340,31 +341,21 @@ impl Render for Setup {
                         )))
                     }),
             )
-            .when(self.state.mode == Mode::Fresh, |d| {
-                d.child(
-                    row()
-                        .child(
-                            control(if self.account {
-                                "✓  附带账号服务"
-                            } else {
-                                "添加账号服务"
-                            })
-                            .id("account")
-                            .when(self.account, |d| {
-                                d.bg(rgb(0x0067c0)).text_color(rgb(0xffffff))
-                            })
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                s.account = !s.account;
-                                cx.notify();
-                            })),
-                        )
-                        .child("可选 MiService，不迁移账号"),
-                )
+            .child(match self.state.account {
+                Account::Missing if matches!(self.state.mode, Mode::Fresh | Mode::Owned) => {
+                    "未检测到小米账号服务，安装或修复时将自动补齐。"
+                }
+                Account::Missing => "未检测到小米账号服务，请通过原管理程序修复。",
+                Account::Managed => "小米账号服务已由 MiConnect 管理。",
+                Account::External => "检测到独立小米账号服务，保留原安装，不迁移账号。",
+                Account::Conflict => "账号服务已禁用、路径异常或归属冲突，请先修复原服务。",
             });
         root = root.child(source);
         let mut commands = row().child(self.action(Task::Status, false, cx));
         for task in [Task::Install, Task::Repair, Task::Uninstall] {
-            if task.allowed(self.state.mode) {
+            if task.allowed(self.state.mode)
+                && (task == Task::Uninstall || self.state.account != Account::Conflict)
+            {
                 commands = commands.child(self.action(task, task != Task::Uninstall, cx));
             }
         }
@@ -393,6 +384,13 @@ impl Render for Setup {
                 card()
                     .when(self.failed, |c| c.border_color(rgb(0xd76553)))
                     .child(div().text_size(px(13.)).child(self.message.clone())),
+            );
+        }
+        if !self.notes.is_empty() {
+            root = root.child(
+                card()
+                    .child(heading("可选依赖 · 不影响基础安装"))
+                    .children(self.notes.clone()),
             );
         }
         root

@@ -54,8 +54,25 @@ function Get-ExpectedCommand([string]$Name) {
     return $cmd
 }
 function Get-Registration([string]$Name) {
-    if (!$spec.Contains($Name)) { throw '未知服务' }
+    if (!$spec.Contains($Name) -and $Name -ne 'MiService') { throw '未知服务' }
     return Get-CimInstance Win32_Service -Filter "Name='$Name'"
+}
+function Assert-ExternalAccount($svc) {
+    $path=$svc.PathName.Trim().Trim('"')
+    if ($path -notmatch '^[A-Za-z]:\\.+\\MiService\.exe$' -or $path.StartsWith($root+'\',[StringComparison]::OrdinalIgnoreCase)) {throw 'MiService 路径异常，未接管'}
+    Assert-PlainPath $path
+    Assert-XiaomiSignature $path
+}
+function Resolve-Account {
+    $svc=Get-Registration 'MiService'
+    if (!$svc) {return $true}
+    if ($svc.StartMode -notin 'Auto','Manual') {throw 'MiService 已禁用，请先修复原账号服务'}
+    if ($inventory.Account) {
+        if ($svc.PathName.Trim() -ine ('"'+(Join-Path $root 'MiService\MiService.exe')+'"')) {throw 'MiService 已由其他安装占用'}
+        return $true
+    }
+    Assert-ExternalAccount $svc
+    return $false
 }
 function Get-LocalPackage {
     if ($Package) { return (Get-Item -LiteralPath $Package).FullName }
@@ -459,6 +476,13 @@ function Test-PayloadTransaction {
     }
     function Assert-Mock([bool]$ok,[string]$message) {if (!$ok){throw $message}}
     try {
+        Assert-Mock (Resolve-Account) 'missing account not selected'
+        $services.MiService=@{PathName='"C:\external\MiService.exe"';StartMode='Disabled'}
+        try {Resolve-Account;throw 'disabled account accepted'} catch {if ($_.Exception.Message -notlike '*MiService*'){throw}}
+        $services.MiService.StartMode='Auto'
+        function Assert-ExternalAccount($svc) {if ($svc.PathName -ne '"C:\external\MiService.exe"') {throw 'unexpected account'}}
+        Assert-Mock (!(Resolve-Account)) 'external account overwritten'
+        $services.Remove('MiService')
         New-MockFiles 'v1'
         try {Install-Payload;throw 'missing injection'}catch{if ($_.Exception.Message -ne 'mock failure'){throw}}
         Assert-Mock ($services.Count -eq 0 -and !(Test-Path -LiteralPath $root)) 'partial install not rolled back'
@@ -502,6 +526,35 @@ function Test-PayloadTransaction {
         Uninstall-Payload
         Assert-Mock (!$mockState.Maf) 'MAFSvr AppID left behind'
         Assert-Mock ($services.Count -eq 0 -and !(Test-Path -LiteralPath (Join-Path $backup 'host.bin')) -and (Test-Path -LiteralPath (Join-Path $backup 'user.bin'))) 'uninstall ownership'
+        $inventory=$null
+        $services.MiService=@{PathName='"C:\external\MiService.exe"';StartMode='Auto'}
+        $Account=Resolve-Account
+        New-MockFiles 'external-account'
+        Install-Payload
+        $inventory=Get-Content -LiteralPath (Join-Path $root $marker) -Raw -Encoding UTF8 | ConvertFrom-Json
+        $backup=Join-Path $base 'removed-external'
+        Uninstall-Payload
+        Assert-Mock (!$inventory.Account -and $services.Count -eq 1 -and $services.MiService.StartMode -eq 'Auto') 'external account removed'
+        $services.Remove('MiService')
+        $inventory=$null
+        New-MockFiles 'legacy-six-services'
+        Install-Payload
+        $inventory=Get-Content -LiteralPath (Join-Path $root $marker) -Raw -Encoding UTF8 | ConvertFrom-Json
+        Assert-Mock (!$inventory.Account -and $services.Count -eq 6) 'legacy service count'
+        $backup=Join-Path $base 'legacy-backup'
+        $Account=Resolve-Account
+        $spec['MiService']='MiService\MiService.exe'
+        New-MockFiles 'with-account'
+        Install-Payload
+        $inventory=Get-Content -LiteralPath (Join-Path $root $marker) -Raw -Encoding UTF8 | ConvertFrom-Json
+        Assert-Mock ($inventory.Account -and $services.Count -eq 7 -and (Resolve-Account)) 'managed account not recorded'
+        $originalAccount=$services.MiService
+        $services.MiService=@{PathName='"C:\external\MiService.exe"';StartMode='Auto'}
+        try {Resolve-Account;throw 'foreign account accepted'} catch {if ($_.Exception.Message -notlike '*其他安装*'){throw}}
+        $services.MiService=$originalAccount
+        $backup=Join-Path $base 'removed-account'
+        Uninstall-Payload
+        Assert-Mock ($services.Count -eq 0) 'owned account registration left behind'
         Write-Output 'Runtime transaction tests passed: registration, collision, rollback, repair, uninstall, user file preservation.'
     } finally {
         if ((Split-Path -Parent $base) -eq $temp -and (Split-Path -Leaf $base) -eq ('XiaomiConnect-mock-'+$token) -and (Test-Path -LiteralPath $base)) {
@@ -548,9 +601,13 @@ Assert-PlainPath $manifestFile
 if (Test-Path -LiteralPath $manifestFile -PathType Leaf) {
     $inventory=Get-Content -LiteralPath $manifestFile -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($inventory.Owner -ne 'XiaomiConnect' -or $inventory.Version -ne $version -or !$inventory.Files.Count) {throw '不受支持的安装记录'}
-    if ($inventory.Account) { $Account=$true }
-    elseif ($Account) {throw '请勿在修复时改变账号组件清单'}
 }
+$deploying=$Action -in 'Install','Repair','Update'
+if ($deploying) {
+    $needed=Resolve-Account
+    if ($Extractor -and [bool]$Account -ne $needed) {throw '账号服务状态已变化，请重新确认'}
+    $Account=$needed
+} else { $Account=[bool]$inventory.Account }
 if ($Account) { $spec['MiService']='MiService\MiService.exe' }
 if ($Action -eq 'Status') {
     foreach ($name in $spec.Keys) {
@@ -598,6 +655,7 @@ try {
     [void][IO.Directory]::CreateDirectory($payload)
     try {
         New-Payload $source $stage $payload
+        if ([bool]$Account -ne (Resolve-Account)) {throw '账号服务状态已变化，部署已中止'}
         Assert-Available
         Install-Payload
         if ($inventory) { Write-Output "上个版本及其数据已保留在 $backup" }

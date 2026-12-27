@@ -91,9 +91,6 @@ pub fn unpack(packed: &Path, folder: &Path) -> Result<()> {
     let mut reader = ArchiveReader::open(packed, Password::empty())?;
     let mut remaining = 8u64 << 30;
     reader.for_each_entries(|entry, data| {
-        if file == "dependences.7z" && entry.name != "MiService2_Setup.exe" {
-            return Ok(true);
-        }
         let name = entry.name.trim_end_matches(['/', '\\']);
         if entry.is_anti_item
             || !safe_member(name)
@@ -103,7 +100,9 @@ pub fn unpack(packed: &Path, folder: &Path) -> Result<()> {
             return Err(io::Error::other(format!("invalid archive member {}", entry.name)).into());
         }
         remaining -= entry.size;
-        if !entry.is_directory && store_member(name) {
+        if !entry.is_directory
+            && (store_member(name) || (file == "dependences.7z" && name != "MiService2_Setup.exe"))
+        {
             // Consume skipped members as well, including members of a solid 7z block.
             if io::copy(data, &mut io::sink())? != entry.size {
                 return Err(io::Error::other("truncated optional member").into());
@@ -151,10 +150,126 @@ pub enum Mode {
 
 pub struct State {
     pub mode: Mode,
+    pub account: Account,
     pub store_blocked: bool,
     pub registered: usize,
     pub ready: bool,
     pub root: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Account {
+    Missing,
+    Managed,
+    External,
+    Conflict,
+}
+
+pub(super) fn owns_account() -> Result<bool> {
+    let bytes = std::fs::read(Path::new(ROOTS[0]).join(MARKER))?;
+    let record: serde_json::Value =
+        serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))?;
+    ensure!(
+        record["Owner"] == "XiaomiConnect" && record["Version"] == "6.0.2.47",
+        "无效的安装记录"
+    );
+    record["Account"].as_bool().context("账号组件清单无效")
+}
+
+fn account_state(mode: Mode) -> Account {
+    let key = match RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SYSTEM\CurrentControlSet\Services\MiService")
+    {
+        Ok(k) => k,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Account::Missing,
+        Err(_) => return Account::Conflict,
+    };
+    let image = key.get_value::<String, _>("ImagePath").unwrap_or_default();
+    let path = Path::new(image.trim().trim_matches('"'));
+    let ours = image
+        .trim()
+        .eq_ignore_ascii_case(&expected_image_path(ROOTS[0], &ACCOUNT));
+    if !matches!(key.get_value::<u32, _>("Start"), Ok(2 | 3))
+        || !path.is_absolute()
+        || !path
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("MiService.exe"))
+    {
+        return Account::Conflict;
+    }
+    if mode == Mode::Owned {
+        match owns_account() {
+            Ok(true) if ours => {
+                return if path.is_file() {
+                    Account::Managed
+                } else {
+                    Account::Missing
+                };
+            }
+            Ok(false) if !ours => (),
+            _ => return Account::Conflict,
+        }
+    }
+    if ours || path.starts_with(ROOTS[0]) || !path.is_file() {
+        Account::Conflict
+    } else {
+        Account::External
+    }
+}
+
+pub fn dependency_notes() -> Vec<String> {
+    let hive = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let dotnet = hive
+        .open_subkey(r"SOFTWARE\dotnet\Setup\InstalledVersions\x64")
+        .and_then(|k| k.get_value::<String, _>("InstallLocation"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(r"C:\Program Files\dotnet"));
+    optional_notes(&dotnet, |service| {
+        if service == "VirtualDisplayDriver" {
+            return Path::new(r"C:\Windows\System32\drivers\UMDF\VirtualDisplayDriver.dll")
+                .is_file();
+        }
+        hive.open_subkey(format!(r"SYSTEM\CurrentControlSet\Services\{service}"))
+            .and_then(|k| k.get_value::<u32, _>("Start"))
+            .is_ok_and(|v| v < 4)
+    })
+}
+
+fn optional_notes(dotnet: &Path, detected: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut notes = Vec::new();
+    let mut missing = Vec::new();
+    for (service, label) in [
+        ("XiaomiBusEnumerator", "虚拟总线"),
+        ("VirtualAudio", "音频"),
+        ("VirtualHID", "键鼠"),
+        ("VirtualCamera", "摄像头"),
+        ("VirtualDisplayDriver", "扩展显示"),
+    ] {
+        if !detected(service) {
+            missing.push(label);
+        }
+    }
+    if !missing.is_empty() {
+        notes.push(format!(
+            "未检测到以下虚拟驱动：{}。相关功能可能受限，请按需使用厂商驱动。",
+            missing.join("、")
+        ));
+    }
+    if !std::fs::read_dir(dotnet.join(r"shared\Microsoft.WindowsDesktop.App"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|d| {
+            d.file_name()
+                .to_string_lossy()
+                .strip_prefix("8.0.")
+                .is_some_and(|v| v.parse::<u32>().is_ok())
+                && d.path().join("PresentationFramework.dll").is_file()
+        })
+    {
+        notes.push("未检测到 .NET 8 桌面运行库 (x64)，原厂剪贴板组件可能无法启动。".into());
+    }
+    notes
 }
 
 fn classify(paths: &[Option<String>], marker: bool, occupied: bool) -> Mode {
@@ -198,7 +313,9 @@ pub fn inspect() -> State {
         _ => None,
     };
     let store_blocked = root.is_some_and(|r| check_runtime(Path::new(r)).is_err());
+    let account = account_state(mode);
     let ready = !store_blocked
+        && (mode != Mode::Owned || matches!(account, Account::Managed | Account::External))
         && registered == SPECS.len()
         && root.is_some_and(|r| {
             let dir = Path::new(r);
@@ -208,6 +325,7 @@ pub fn inspect() -> State {
         });
     State {
         mode,
+        account,
         store_blocked,
         registered,
         ready,
@@ -393,8 +511,19 @@ pub fn apply(args: &[String]) -> Result<()> {
     };
     let pid = args[3].parse()?;
     let _owner = open_owner(pid, args[4].parse()?)?;
-    ensure!(task.allowed(inspect().mode), "无法操作外部或冲突的运行时");
-    let account = args[5] == "1" && task == Task::Install;
+    let state = inspect();
+    ensure!(task.allowed(state.mode), "无法操作外部或冲突的运行时");
+    let account = if matches!(task, Task::Install | Task::Repair) {
+        match state.account {
+            Account::Missing | Account::Managed => true,
+            Account::External => false,
+            Account::Conflict => {
+                bail!("MiService 已禁用、路径异常或归属冲突，请先修复原账号服务。")
+            }
+        }
+    } else {
+        false
+    };
     let path = if args[6] == "-" {
         None
     } else {
@@ -418,9 +547,12 @@ pub fn apply(args: &[String]) -> Result<()> {
         Task::Uninstall => {
             "将注销本程序管理的服务并删除清单中未修改的文件。保留外部服务、用户数据和历史备份。"
         }
-        Task::Repair => "将重新部署并补齐缺失服务，旧目录保留为备份。",
-        _ if account => "将安装六项手动服务和可选的 MiService 账号服务。",
-        _ => "将安装六项手动服务，不安装驱动或账号组件。",
+        Task::Repair if account => {
+            "将修复互联运行时及自管账号服务，保留旧目录。不安装驱动或 .NET。"
+        }
+        Task::Repair => "将修复互联运行时，保留旧目录和已有独立账号服务。不安装驱动或 .NET。",
+        _ if account => "将安装六项互联服务，并自动补齐缺少的小米账号服务。不安装驱动或 .NET。",
+        _ => "将安装六项互联服务，复用已有的小米账号服务。不安装驱动或 .NET。",
     };
     let source = if matches!(task, Task::Uninstall | Task::FullUninstall) {
         String::new()
@@ -453,6 +585,20 @@ pub fn apply(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn optional_dependencies_report_only_missing_features() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join(r"shared\Microsoft.WindowsDesktop.App");
+        for version in ["9.0.0", "8.0.29"] {
+            let path = app.join(version);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("PresentationFramework.dll"), []).unwrap();
+            let notes = optional_notes(dir.path(), |s| s != "VirtualHID");
+            assert!(notes[0].contains("键鼠") && !notes[0].contains("音频"));
+            assert_eq!(notes.iter().any(|s| s.contains(".NET")), version == "9.0.0");
+        }
+        assert!(optional_notes(dir.path(), |_| true).is_empty());
+    }
     #[test]
     fn store_files_are_excluded_and_block_legacy_launch() {
         let dir = tempfile::tempdir().unwrap();

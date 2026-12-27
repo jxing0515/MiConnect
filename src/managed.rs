@@ -58,6 +58,11 @@ pub struct Spec {
     pub suffix: &'static str,
 }
 
+const ACCOUNT: Spec = Spec {
+    name: "MiService",
+    relative: r"MiService\MiService.exe",
+    suffix: "",
+};
 pub const SPECS: [Spec; 6] = [
     Spec {
         name: "XiaomiService",
@@ -138,6 +143,7 @@ fn wide(value: &str) -> Vec<u16> {
 fn spec_by_name(name: &str) -> Result<&'static Spec> {
     SPECS
         .iter()
+        .chain([&ACCOUNT])
         .find(|spec| spec.name.eq_ignore_ascii_case(name))
         .context("Unexpected service")
 }
@@ -443,7 +449,15 @@ impl NativeScm {
                 .eq_ignore_ascii_case(&expected_image_path(root, spec)),
             "Unexpected registration for {name}"
         );
-        verify_signed_file(Path::new(&service_file(root, spec)))?;
+        let file = service_file(root, spec);
+        if spec.name == ACCOUNT.name {
+            ensure!(root == ROOTS[0], "外部账号服务不由本程序管理");
+            verify_signed_file(Path::new(&file)).or_else(|_| {
+                crate::signature::verify_signed(Path::new(&file), "Xiaomi Communications Co., Ltd.")
+            })?;
+        } else {
+            verify_signed_file(Path::new(&file))?;
+        }
         ensure!(config.start_type != SERVICE_DISABLED, "Disabled: {name}");
         for dependency in &config.dependencies {
             if dependency.is_empty() || dependency.starts_with('+') {
@@ -576,9 +590,9 @@ impl Scm for NativeScm {
     }
 }
 
-fn prepare(scm: &mut dyn Scm) -> Result<Vec<(&'static str, State)>> {
+fn prepare(scm: &mut dyn Scm, account: bool) -> Result<Vec<(&'static str, State)>> {
     let mut initial = Vec::with_capacity(SPECS.len());
-    for spec in SPECS {
+    for spec in account.then_some(ACCOUNT).into_iter().chain(SPECS) {
         let snapshot = scm.snapshot(spec.name)?;
         scm.validate(spec.name)?;
         match snapshot.state {
@@ -595,7 +609,8 @@ fn start_services(
     owned: &mut Vec<Owned>,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<Vec<Owned>> {
-    for spec in SPECS {
+    for &(name, before) in initial {
+        let spec = spec_by_name(name)?;
         if cancelled() {
             bail!("Launcher closed before startup completed");
         }
@@ -606,11 +621,7 @@ fn start_services(
         if current.state == State::Running {
             continue;
         }
-        let before = initial
-            .iter()
-            .find(|(name, _)| *name == spec.name)
-            .map(|(_, state)| *state);
-        if before != Some(State::Stopped) || current.state != State::Stopped {
+        if before != State::Stopped || current.state != State::Stopped {
             bail!("State changed: {}", spec.name);
         }
         scm.validate(spec.name)?;
@@ -634,8 +645,9 @@ fn start_services(
             }
         }
     }
-    let mut targets = Vec::with_capacity(SPECS.len());
-    for spec in SPECS {
+    let mut targets = Vec::with_capacity(initial.len());
+    for &(name, _) in initial {
+        let spec = spec_by_name(name)?;
         let snapshot = scm.snapshot(spec.name)?;
         ensure!(
             snapshot.state == State::Running,
@@ -1007,8 +1019,9 @@ fn helper_run(args: &[String]) -> Result<i32> {
         .to_owned();
     deploy::check_runtime(Path::new(&root))?;
     verify_signed_file(Path::new(&format!("{root}\\{HOST_FILE}")))?;
+    let account = root == ROOTS[0] && deploy::owns_account()?;
     scm.runtime = Some(root);
-    let initial = prepare(&mut scm)?;
+    let initial = prepare(&mut scm, account)?;
     let mut baseline = scm.host_identities()?;
     let cold_managed = baseline.is_empty()
         && scm.runtime.as_deref() == Some(ROOTS[0])
@@ -1071,7 +1084,7 @@ fn helper_run(args: &[String]) -> Result<i32> {
             }
             if exit_code == 0
                 && cold_managed
-                && owned.len() == SPECS.len()
+                && owned.len() == initial.len()
                 && settle_dist(&mut scm, shutdown_start, Duration::from_secs(3)).is_err()
             {
                 exit_code = 2;
@@ -1319,7 +1332,10 @@ mod tests {
             if self.failure == Some(name) {
                 return Ok(StartOutcome::Failed(8));
             }
-            let index = SPECS.iter().position(|spec| spec.name == name).unwrap() as u32;
+            let index = SPECS
+                .iter()
+                .position(|spec| spec.name == name)
+                .unwrap_or(SPECS.len()) as u32;
             let pid = 200 + self.log.len() as u32 + index;
             let service = self.services.get_mut(name).unwrap();
             service.state = State::Running;
@@ -1503,6 +1519,24 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn managed_account_starts_before_runtime_and_stops_on_exit() -> Result<()> {
+        let mut scm = MockScm::new();
+        scm.services.insert(
+            "MiService",
+            MockService {
+                state: State::Stopped,
+                pid: 0,
+            },
+        );
+        let initial = prepare(&mut scm, true)?;
+        let targets = start_services(&mut scm, &initial, &mut Vec::new(), &mut || false)?;
+        assert_eq!(scm.log[0], "start:MiService");
+        assert_eq!(restore_services(&mut scm, &targets, &[]), 0);
+        assert_eq!(scm.services["MiService"].state, State::Stopped);
+        Ok(())
     }
 
     #[test]
