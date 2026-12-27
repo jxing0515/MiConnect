@@ -402,7 +402,7 @@ pub fn apply(args: &[String]) -> Result<()> {
     );
     let detail = match task {
         Task::Uninstall => {
-            "将注销本程序管理的服务并删除清单中未修改的文件。请提前移除自启动及资源管理器菜单。"
+            "将注销本程序管理的服务并删除清单中未修改的文件。保留外部服务、用户数据和历史备份。"
         }
         Task::Repair => "将重新部署并补齐缺失服务，旧目录保留为备份。",
         _ if account => "将安装六项手动服务和可选的 MiService 账号服务。",

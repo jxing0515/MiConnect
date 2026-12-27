@@ -183,6 +183,18 @@ fn name() -> String {
     std::env::var_os("SESSIONNAME").hash(&mut hash);
     format!(r"\\.\pipe\xiaomiconnect_send_v1_{:x}", hash.finish())
 }
+pub fn tray_running() -> Result<bool> {
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(name())
+    {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) if e.raw_os_error() == Some(231) => Ok(true),
+        Err(e) => Err(e.into()),
+    }
+}
 fn validate(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     ensure!(
         !paths.is_empty()
@@ -302,6 +314,7 @@ mod tests {
     fn concurrent_shell_invocations_are_delivered_once() {
         let (tx, rx) = std::sync::mpsc::channel();
         assert!(serve(move |paths| tx.send(paths).is_ok()));
+        assert!(tray_running().unwrap());
         let clients: Vec<_> = (0..12)
             .map(|i| {
                 std::thread::spawn(move || {

@@ -42,6 +42,7 @@ enum Msg {
     TestSection(session::Section, mpsc::Sender<PageCheck>),
     Quit,
     Setup,
+    Uninstall,
     Stopped,
     Frame(Instant),
 }
@@ -477,7 +478,7 @@ fn main() {
     }
     let (cmd, commands) = async_channel::unbounded();
     let (ready, done) = mpsc::channel();
-    let maintenance = std::rc::Rc::new(std::cell::Cell::new(false));
+    let maintenance = std::rc::Rc::new(std::cell::Cell::new(None));
     let setup_requested = maintenance.clone();
     gpui_platform::application()
         .with_quit_mode(QuitMode::Explicit)
@@ -527,9 +528,23 @@ fn main() {
                             cx.update(|cx| cx.quit());
                             break;
                         }
-                        Msg::Quit | Msg::Setup => {
-                            if matches!(msg, Msg::Setup) {
-                                setup_requested.set(true);
+                        Msg::Quit | Msg::Setup | Msg::Uninstall if !quitting => {
+                            if matches!(msg, Msg::Uninstall) {
+                                if view.tools.tasks.iter().any(|t| t.active || t.cancelling)
+                                    || !view.tools.incoming.is_empty()
+                                    || !view.more.television.idle()
+                                    || view.controls.links.iter().any(|l| {
+                                        l.confirmed_operation().is_some() || l.requested().is_some()
+                                    })
+                                {
+                                    managed::show_error(
+                                        "请先结束传输、投屏和跨设备连接，再卸载 MiConnect。",
+                                    );
+                                    continue;
+                                }
+                                setup_requested.set(Some("--uninstall"));
+                            } else if matches!(msg, Msg::Setup) {
+                                setup_requested.set(Some("--setup"));
                             }
                             quitting = true;
                             if let Some(w) = settings.take() {
@@ -543,6 +558,7 @@ fn main() {
                             }
                             cmd.close();
                         }
+                        Msg::Quit | Msg::Setup | Msg::Uninstall => continue,
                         _ if quitting => continue,
                         Msg::SendFiles(paths) => {
                             if let Some(w) = panel {
@@ -1021,9 +1037,9 @@ fn main() {
             .detach();
         });
     drop(managed_guard);
-    if maintenance.get() {
+    if let Some(flag) = maintenance.get() {
         if let Err(err) = std::env::current_exe()
-            .and_then(|exe| std::process::Command::new(exe).arg("--setup").spawn())
+            .and_then(|exe| std::process::Command::new(exe).arg(flag).spawn())
         {
             managed::show_error(&format!("无法打开部署窗口：{err}"));
         }

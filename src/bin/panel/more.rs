@@ -681,6 +681,11 @@ impl Panel {
                                 .bg(layer(self.dark))
                                 .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
                         };
+                        body = body.child(block("卸载 MiConnect")
+                            .child(note("先退出互联，再确认移除本程序、自管运行时和当前用户的系统集成。保留账号和个人文件。"))
+                            .child(button("退出并卸载…").id("uninstall-app").on_click(cx.listener(|p, _, _, _| {
+                                let _ = p.tx.try_send(Msg::Uninstall);
+                            }))));
                         let mut group = block("无线连接与地区");
                         group = group.child(note(state.settings.region.clone()).flex_none());
                         let radio_label = |value: Option<bool>| match value {

@@ -1,6 +1,7 @@
 use super::*;
 use gpui::rgba;
 use managed::deploy::{self, Mode, Task};
+mod uninstall;
 
 pub(super) fn handle(args: &[String]) -> bool {
     let flag = args.get(1).map(String::as_str);
@@ -44,10 +45,20 @@ pub(super) fn handle(args: &[String]) -> bool {
         }
         return true;
     }
+    if flag == Some("--uninstall") {
+        if let Err(e) = uninstall::run() {
+            managed::show_error(&format!("卸载未完成，已保留主程序。\n{e:#}"));
+            std::process::exit(1);
+        }
+        return true;
+    }
     if args.len() != 1 && flag != Some("--setup") {
         return false;
     }
     let state = deploy::inspect();
+    if state.ready {
+        uninstall::register();
+    }
     if args.len() == 1 && state.ready {
         return false;
     }
@@ -147,6 +158,9 @@ impl Setup {
             let _ = this.update_in(cx, |s, w, cx| {
                 s.busy = None;
                 s.failed = result.is_err();
+                if !s.failed && matches!(task, Task::Install | Task::Repair) {
+                    uninstall::register();
+                }
                 if task == Task::Download && !s.failed {
                     s.package = None;
                 }
@@ -354,7 +368,26 @@ impl Render for Setup {
                 commands = commands.child(self.action(task, task != Task::Uninstall, cx));
             }
         }
-        root = root.child(commands);
+        root = root.child(commands).child(
+            row().child(
+                control("卸载 MiConnect…")
+                    .id("remove-app")
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        if s.busy.is_none() {
+                            match uninstall::run() {
+                                Ok(true) => cx.quit(),
+                                Ok(false) => (),
+                                Err(e) => {
+                                    s.failed = true;
+                                    s.message = format!("卸载未完成：{e:#}");
+                                    s.state = deploy::inspect();
+                                    cx.notify();
+                                }
+                            }
+                        }
+                    })),
+            ),
+        );
         if !self.message.is_empty() {
             root = root.child(
                 card()
