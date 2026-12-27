@@ -537,8 +537,7 @@ fn main() {
                         }
                         Msg::Quit | Msg::Setup | Msg::Uninstall if !quitting => {
                             if matches!(msg, Msg::Setup | Msg::Uninstall) {
-                                if view.tools.tasks.iter().any(|t| t.active || t.cancelling)
-                                    || !view.tools.incoming.is_empty()
+                                if view.tools.transfers_busy()
                                     || !view.more.television.idle()
                                     || view.controls.links.iter().any(|l| {
                                         l.confirmed_operation().is_some() || l.requested().is_some()

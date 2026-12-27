@@ -84,6 +84,41 @@ impl Panel {
         let files = &self.selection.files;
         let mut body = card(self.dark).flex().flex_col().gap_2().p_3();
         if files.is_empty() {
+            if let Some(unsent) = &self.view.tools.unsent {
+                let mut actions = div().flex().gap_2();
+                for (restore, label) in [(true, "恢复文件选择"), (false, "忽略")] {
+                    let previous = unsent.clone();
+                    actions = actions.child(button(label).id(label).on_click(cx.listener(
+                        move |p, _, _, cx| {
+                            if p.selection.picking
+                                || !p.selection.files.is_empty()
+                                || !p
+                                    .view
+                                    .tools
+                                    .unsent
+                                    .as_ref()
+                                    .is_some_and(|v| std::sync::Arc::ptr_eq(v, &previous))
+                            {
+                                return;
+                            }
+                            if restore {
+                                p.set_send_files(previous.to_vec(), cx);
+                            }
+                            let _ = p
+                                .cmd
+                                .try_send(Action::Tool(Request::DismissUnsent(previous.clone())));
+                            p.view.tools.unsent = None;
+                            cx.notify();
+                        },
+                    )));
+                }
+                body = body
+                    .child(note(format!(
+                        "上次有 {} 项未发送。恢复后请重新选择接收设备。",
+                        unsent.len()
+                    )))
+                    .child(actions);
+            }
             body = body.child(
                 div()
                     .flex()
@@ -167,7 +202,7 @@ impl Panel {
     pub(super) fn send_bar(&self, cx: &mut Context<Self>) -> gpui::Div {
         let s = &self.selection;
         let targets = &self.view.tools.targets;
-        let ready = s.ready(targets);
+        let ready = !self.view.tools.preparing_send && s.ready(targets);
         let text = match &s.target {
             None => "请选择接收设备".into(),
             Some(t) if !targets.contains(t) => "设备已变化，请重新选择".into(),
@@ -182,7 +217,7 @@ impl Panel {
             .hover(|s| s.bg(rgb(0x075bb4)));
         if ready {
             send = send.on_click(cx.listener(|p, _, _, cx| {
-                if !p.selection.ready(&p.view.tools.targets) {
+                if p.view.tools.preparing_send || !p.selection.ready(&p.view.tools.targets) {
                     return;
                 }
                 if let Some(to) = p.selection.target.clone() {
@@ -190,6 +225,7 @@ impl Panel {
                     if p.cmd.try_send(Action::Tool(request)).is_ok() {
                         p.selection.files.clear();
                         p.selection.target = None;
+                        p.view.tools.unsent = None;
                         p.view.tools.share_note = "正在核对接收方…".into();
                     } else {
                         p.view.tools.share_note = "发送请求未提交，请重试".into();

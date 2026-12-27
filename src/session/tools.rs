@@ -238,6 +238,9 @@ pub struct Tools {
     pub incoming: Vec<Incoming>,
     pub targets: Vec<Target>,
     pub tasks: Vec<TransferTask>,
+    pub unsent: Option<std::sync::Arc<[PathBuf]>>,
+    pub preparing_send: bool,
+    active_transfers: bool,
     pub receive_scope: Option<ReceiveScope>,
     pub download_folder: Option<String>,
     pub receiver_name: Option<String>,
@@ -268,6 +271,7 @@ pub enum Request {
     Clipboard,
     Close,
     Send(Target, Vec<PathBuf>),
+    DismissUnsent(std::sync::Arc<[PathBuf]>),
     HideTask(TransferTask),
     Copy(Clip),
     Paste(Clip, PasteTarget, Instant),
@@ -446,11 +450,14 @@ fn task_rows(status: &Value, progress: &Value) -> Vec<TransferTask> {
         "已拒绝",
         "完成",
     ];
-    status["statuses"]
+    let rows = status["statuses"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|s| s["event"] != "taskArrived")
+        .filter(|s| s["event"] != "taskArrived");
+    rows.clone()
+        .filter(|s| task_state(s) <= 5)
+        .chain(rows.filter(|s| task_state(s) > 5))
         .take(30)
         .map(|s| {
             let state = task_state(s);
@@ -498,6 +505,13 @@ fn task_rows(status: &Value, progress: &Value) -> Vec<TransferTask> {
         .collect()
 }
 impl Tools {
+    pub fn transfers_busy(&self) -> bool {
+        self.preparing_send
+            || self.active_transfers
+            || !self.incoming.is_empty()
+            || !self.cancelling.is_empty()
+    }
+
     fn record_received(&mut self, device: String, task: i32, name: String) {
         if self.received.as_ref().is_some_and(|row| {
             row.device.eq_ignore_ascii_case(&device) && row.task == task && row.name == name
@@ -786,7 +800,12 @@ impl Tools {
                         && nonce.is_none_or(|nonce| nonce == d.nonce)
                 });
             self.dirty = self.share_open;
-            return changed;
+            let started = !self.active_transfers
+                && !m.ends_with("taskSucceeded")
+                && !m.ends_with("taskFailed")
+                && state.is_none_or(|s| s <= 5);
+            self.active_transfers |= started;
+            return changed || started;
         }
         if self.share_open && m.starts_with("smartshare.midrop.event.") {
             self.dirty = true;
@@ -899,15 +918,13 @@ async fn fetch_tasks(pid: Option<u32>, tx: &watch::Sender<Cache>) {
         ensure!(v["statuses"].is_array(), "missing tasks");
         Ok(v)
     });
-    let progress = if status.as_ref().is_ok_and(|s| {
-        s["statuses"].as_array().is_some_and(|a| {
-            a.iter().any(|t| {
-                text(&t["state"])
-                    .and_then(|v| v.parse::<u8>().ok())
-                    .is_some_and(|state| state <= 5)
-            })
-        })
-    }) {
+    // The panel only shows 30 rows and clears them on close. Maintenance needs the full snapshot.
+    let active = status.as_ref().is_ok_and(|s| {
+        s["statuses"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| task_state(row) <= 5))
+    });
+    let progress = if active && tx.borrow().tools.share_open {
         rpc(pid, "smartshare.midrop.task.progress.get", json!({}))
             .await
             .unwrap_or_default()
@@ -921,7 +938,10 @@ async fn fetch_tasks(pid: Option<u32>, tx: &watch::Sender<Cache>) {
             return;
         };
         if revision == t.incoming_revision {
+            t.active_transfers = active;
             t.reconcile_incoming(&status);
+        } else {
+            t.active_transfers |= active;
         }
         for row in status["statuses"].as_array().into_iter().flatten() {
             t.update_staged(row, transfer_finished(row));
@@ -965,9 +985,14 @@ async fn fetch_tasks(pid: Option<u32>, tx: &watch::Sender<Cache>) {
         });
         let mut expired = false;
         t.cancelling.retain(|id, time| {
-            let active = tasks
-                .iter()
-                .any(|task| task.active && task.id.as_ref() == Some(id));
+            let active = status["statuses"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|row| {
+                    active_task(task_state(row), Some(id))
+                        && TransferId::parse(row).as_ref() == Some(id)
+                });
             let pending = time.elapsed() < Duration::from_secs(15);
             expired |= active && !pending;
             active && pending
@@ -1234,6 +1259,7 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
             tx.send_modify(|c| {
                 current = c.tools.remove_incoming(|q| q == &item)
                     && item.received.elapsed() < Duration::from_secs(120);
+                c.tools.active_transfers |= current && accept;
             });
             let method = if accept {
                 "smartshare.midrop.receiveTask"
@@ -1547,7 +1573,21 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
             };
             tx.send_modify(|c| c.tools.clip_note = note.into());
         }
-        Request::Send(to, paths) => {
+        Request::DismissUnsent(files) => tx.send_modify(|c| {
+            if c.tools
+                .unsent
+                .as_ref()
+                .is_some_and(|old| std::sync::Arc::ptr_eq(old, &files))
+            {
+                c.tools.unsent = None;
+            }
+        }),
+        Request::Send(to, original) => {
+            tx.send_modify(|c| {
+                c.tools.unsent = None;
+                c.tools.preparing_send = true;
+                c.tools.share_note = "正在核对接收方…".into();
+            });
             let known = tx.borrow().tools.targets.contains(&to);
             let valid = known
                 && rpc(pid, NEARBY, json!({}))
@@ -1556,16 +1596,18 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
                     .is_ok_and(|items| items.contains(&to));
             let mut prepared = None;
             let mut staged_path = None;
-            let mut paths = paths;
-            if valid && archive::needs_archive(&paths) {
+            if valid && archive::needs_archive(&original) {
                 tx.send_modify(|c| c.tools.share_note = "正在打包文件夹 / 多目录文件…".into());
-                match archive::prepare(paths).await {
+                match archive::prepare(original.clone()).await {
                     Ok(file) => {
-                        paths = vec![file.path.clone()];
                         prepared = Some(file);
                     }
                     Err(error) => {
-                        tx.send_modify(|c| c.tools.share_note = format!("打包失败：{}", error));
+                        tx.send_modify(|c| {
+                            c.tools.preparing_send = false;
+                            c.tools.unsent = Some(original.into());
+                            c.tools.share_note = format!("打包失败，未发送：{error}");
+                        });
                         return;
                     }
                 }
@@ -1576,9 +1618,13 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
                         .await
                         .and_then(|v| targets(&v))
                         .is_ok_and(|items| items.contains(&to)));
+            let paths = prepared
+                .as_ref()
+                .map_or(original.as_slice(), |file| std::slice::from_ref(&file.path));
+            let mut submitted = false;
             let note = if !valid {
                 "接收方已变化，未发送"
-            } else if let Ok(args) = payload(&to, &paths) {
+            } else if let Ok(args) = payload(&to, paths) {
                 if let Some(file) = prepared.take() {
                     let path = file.persist();
                     staged_path = Some(path.clone());
@@ -1597,6 +1643,7 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
                     c.transfer_inflight = true;
                     false
                 });
+                submitted = true;
                 let confirmed = rpc(pid, "smartshare.midrop.createSendTask", args)
                     .await
                     .is_ok();
@@ -1617,7 +1664,14 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
             } else {
                 "文件已变化，未发送"
             };
-            tx.send_modify(|c| c.tools.share_note = note.into());
+            tx.send_modify(|c| {
+                c.tools.preparing_send = false;
+                c.tools.active_transfers |= submitted;
+                if !submitted && !original.is_empty() {
+                    c.tools.unsent = Some(original.into());
+                }
+                c.tools.share_note = note.into();
+            });
             fetch_share(pid, tx, false).await;
         }
     }
@@ -1634,7 +1688,7 @@ pub(super) fn worker(
         loop {
             tokio::select! {
             req=recv.recv()=>match req{Some(r)=>handle(pid,&tx,r).await,None=>break},
-            _=interval.tick(),if pid.is_some() || tx.borrow().tools.share_open=>tick(pid,&tx).await,
+            _=interval.tick(),if pid.is_some() || tx.borrow().tools.share_open || tx.borrow().tools.active_transfers=>tick(pid,&tx).await,
             }
         }
     });
@@ -1674,9 +1728,8 @@ async fn tick(pid: Option<u32>, tx: &watch::Sender<Cache>) {
         let c = tx.borrow();
         let t = &c.tools;
         (
-            t.share_open
-                && (t.dirty || t.tasks.iter().any(|task| task.active) || !t.cancelling.is_empty()),
-            t.dirty,
+            (t.share_open && t.dirty) || t.active_transfers || !t.cancelling.is_empty(),
+            t.share_open && t.dirty,
             t.clip_open && t.clipboard_dirty,
             t.pending
                 .is_some_and(|t| t.elapsed() >= Duration::from_secs(10)),
@@ -1694,7 +1747,7 @@ async fn tick(pid: Option<u32>, tx: &watch::Sender<Cache>) {
         }
     });
     if share {
-        // Only pull task progress periodically while a transfer is visible.
+        // Closed pages still need status, but not progress or discovery.
         // Empty discovery also gets a bounded startup retry window.
         if dirty {
             fetch_share(pid, tx, false).await;
@@ -1839,6 +1892,25 @@ mod tests {
         tx.send_if_modified(|c| c.tools.event(name, &data));
     }
     #[tokio::test]
+    async fn maintenance_guard_survives_hidden_tasks_and_closed_page() {
+        let tx = context();
+        let mut rows = vec![json!({"state":12}); 30];
+        rows.push(json!({"deviceId":22,"taskId":18,"state":"5","type":0}));
+        TASK_STATUS.with_borrow_mut(|v| *v = Some(json!({"statuses":rows})));
+        handle(Some(7), &tx, Request::Share).await;
+        assert!(tx.borrow().tools.transfers_busy());
+        assert!(tx.borrow().tools.tasks[0].active);
+        handle(Some(7), &tx, Request::Close).await;
+        assert!(tx.borrow().tools.transfers_busy());
+        TASK_STATUS.with_borrow_mut(|v| *v = Some(json!({})));
+        tick(Some(7), &tx).await;
+        assert!(tx.borrow().tools.transfers_busy());
+        TASK_STATUS.with_borrow_mut(|v| *v = Some(json!({"statuses":[{"state":"12"}]})));
+        tick(Some(7), &tx).await;
+        assert!(!tx.borrow().tools.transfers_busy());
+    }
+
+    #[tokio::test]
     async fn only_named_online_target_and_existing_files() {
         let tx = context();
         handle(None, &tx, Request::Share).await;
@@ -1854,7 +1926,13 @@ mod tests {
         assert_eq!(req["files"], json!([file]));
         assert_eq!(req["type"], 3);
         target.name = "changed".into();
-        handle(None, &tx, Request::Send(target, vec![file])).await;
+        handle(None, &tx, Request::Send(target, vec![file.clone()])).await;
+        assert_eq!(calls(method).len(), 1);
+        let failed = tx.borrow().tools.unsent.clone().unwrap();
+        assert_eq!(&*failed, &[file]);
+        assert!(!tx.borrow().tools.transfers_busy());
+        handle(None, &tx, Request::DismissUnsent(failed)).await;
+        assert!(tx.borrow().tools.unsent.is_none());
         assert_eq!(calls(method).len(), 1);
     }
     #[test]
@@ -1922,7 +2000,7 @@ mod tests {
         let tx = context();
         let mut rows =
             vec![json!({"deviceId":22,"taskId":18,"type":0,"state":5,"task":{"nounce":1}})];
-        rows.resize(30, json!({"state":12}));
+        rows.resize(30, json!({"state":5,"deviceId":33,"taskId":77}));
         rows.push(json!({"deviceId":"22","taskId":18,"type":1,"state":4,"task":{"nounce":2}}));
         TASK_STATUS.with_borrow_mut(|v| *v = Some(json!({"statuses":rows})));
         handle(Some(7), &tx, Request::Share).await;
@@ -2289,6 +2367,7 @@ mod tests {
         handle(Some(7), &tx, Request::Send(target, vec![first, second])).await;
         assert!(tx.borrow().tools.staged.is_empty());
         assert!(tx.borrow().tools.share_note.contains("结果未确认"));
+        assert!(tx.borrow().tools.unsent.is_none());
         FAIL.set(false);
         Ok(())
     }
