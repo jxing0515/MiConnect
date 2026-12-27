@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>MiConnect</title>
+  <defs>
+    <linearGradient id="screen" x1="0" y1="0" x2=".72" y2="1">
+      <stop stop-color="#6cedff"/><stop offset=".4" stop-color="#1da3ff"/><stop offset="1" stop-color="#3234d9"/>
+    </linearGradient>
+    <linearGradient id="phone" x1="0" y1="0" x2=".88" y2="1">
+      <stop stop-color="#f6faff"/><stop offset=".4" stop-color="#a5ecff"/><stop offset="1" stop-color="#33aaff"/>
+    </linearGradient>
+    <linearGradient id="back" x2=".4" y2="1">
+      <stop stop-color="#3182ff"/><stop offset="1" stop-color="#3025b9"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="29" width="206" height="158" rx="37" fill="url(#back)"/>
+  <rect x="8" y="23" width="206" height="154" rx="37" fill="url(#screen)"/>
+  <path d="M8 140C81 140 128 96 171 34L177 23Q214 23 214 60V140Q214 177 177 177H45Q8 177 8 140" fill="url(#back)" opacity=".65"/>
+  <rect x="127" y="73" width="120" height="164" rx="32" fill="url(#back)"/>
+  <rect x="131" y="76" width="116" height="156" rx="30" fill="url(#phone)"/>
+  <rect x="170" y="205" width="38" height="9" rx="4.5" fill="#0756d6"/>
+  <path d="M67 120V110Q67 86 91 86H121M99 65L121 86 99 107" stroke="white" stroke-width="15" stroke-linejoin="round" stroke-linecap="round" fill="none"/>
+</svg>

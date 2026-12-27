@@ -1,0 +1,272 @@
+use super::*;
+use gpui::{linear_color_stop, linear_gradient, rgba};
+use session::{MoreRequest, Section};
+mod tray;
+pub(crate) use tray::Route;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum SettingsPage {
+    Features,
+    Receive,
+    Devices,
+    System,
+    Shortcuts,
+    Account,
+    Headphones,
+}
+use SettingsPage::*;
+
+const NAV: [(SettingsPage, &str, &str); 7] = [
+    (Features, "\u{e774}", "互联功能"),
+    (Devices, "\u{e772}", "设备管理"),
+    (Headphones, "\u{e7f6}", "耳机管理"),
+    (Receive, "\u{e896}", "文件接收"),
+    (Shortcuts, "\u{e765}", "快捷键"),
+    (System, "\u{e770}", "系统集成"),
+    (Account, "\u{e77b}", "小米账号"),
+];
+
+pub(super) fn card(dark: bool) -> gpui::Div {
+    div()
+        .flex_none()
+        .rounded(px(12.))
+        .bg(layer(dark))
+        .border_1()
+        .border_color(rgba(if dark { 0xffffff18 } else { 0x293b560f }))
+}
+fn title(text: impl Into<gpui::SharedString>) -> gpui::Div {
+    div()
+        .text_size(px(19.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(text.into())
+}
+pub(super) fn identity(code: &'static str, name: String, detail: String, dark: bool) -> gpui::Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_3()
+        .child(
+            icon(code)
+                .flex_none()
+                .rounded_full()
+                .bg(rgba(0x509dff22))
+                .text_color(rgb(if dark { 0x8bccff } else { 0x0067c0 })),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .truncate()
+                        .child(name),
+                )
+                .when(!detail.is_empty(), |d| d.child(note(detail))),
+        )
+}
+fn icon(code: &'static str) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(36.))
+        .rounded(px(6.))
+        .child(glyph(code, 17.))
+}
+fn base(dark: bool) -> gpui::Div {
+    div()
+        .size_full()
+        .flex()
+        .font_family("Microsoft YaHei UI")
+        .text_size(px(14.))
+        .text_color(rgb(if dark { 0xf5f5f5 } else { 0x1b1b1b }))
+        .bg(linear_gradient(
+            148.,
+            linear_color_stop(rgba(if dark { 0x25436455 } else { 0xcde8ff73 }), 0.),
+            linear_color_stop(rgba(if dark { 0x1d192849 } else { 0xf6eff957 }), 1.),
+        ))
+}
+
+impl Panel {
+    pub(crate) fn settings_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
+        if self.selection.picking {
+            return;
+        }
+        if self.settings == Some(Receive) && page != Receive {
+            let _ = self.cmd.try_send(Action::Tool(Request::Receiver(false)));
+        }
+        self.settings = Some(page);
+        let section = if page == Headphones {
+            Section::Earphones
+        } else if page == Account {
+            Section::Account
+        } else {
+            Section::Settings
+        };
+        self.selection = Selection {
+            page: if page == Receive {
+                Page::Share
+            } else {
+                Page::More
+            },
+            more_section: section,
+            ..Default::default()
+        };
+        let _ = self.cmd.try_send(match page {
+            Receive => Action::Tool(Request::Receiver(true)),
+            Devices => Action::Refresh,
+            _ => Action::More(MoreRequest::Read(section)),
+        });
+        cx.notify();
+    }
+
+    fn settings_view(&self, page: SettingsPage, cx: &mut Context<Self>) -> gpui::Div {
+        let mut nav = div()
+            .w(px(200.))
+            .bg(rgba(if self.dark { 0x0c111921 } else { 0xffffff26 }))
+            .border_r_1()
+            .border_color(rgba(0x80808020))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_3()
+            .pt_6()
+            .child(div().px_3().pb_4().child(title("设置")));
+        let mut heading = "";
+        for (idx, (item, code, label)) in NAV.into_iter().enumerate() {
+            let active = page == item;
+            if active {
+                heading = label;
+            }
+            nav = nav.child(
+                div()
+                    .id(("settings-nav", idx))
+                    .flex()
+                    .items_center()
+                    .h(px(40.))
+                    .gap_3()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(gpui::rgba(0x88888821)))
+                    .when(active, |d| {
+                        d.bg(rgba(if self.dark { 0xffffff18 } else { 0x12396910 }))
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .child(div().w(px(3.)).h(px(17.)).rounded_full().when(active, |d| {
+                        d.bg(rgb(if self.dark { 0x62b7ff } else { 0x0067c0 }))
+                    }))
+                    .child(glyph(code, 16.))
+                    .child(label)
+                    .on_click(cx.listener(move |p, _, _, cx| p.settings_page(item, cx))),
+            );
+        }
+        let content = if page == Devices {
+            let mut list = div()
+                .id("managed-devices")
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap_2();
+            list = list.child(note("置顶的设备会优先显示在托盘面板中。"));
+            if !self.view.more.note.is_empty() {
+                list = list.child(note(self.view.more.note.clone()));
+            }
+            if self.view.devices.is_empty() {
+                list = list.child(card(self.dark).p_3().child(note("暂无可管理的设备")));
+            }
+            for (i, d) in self.view.devices.iter().enumerate() {
+                let id = d.pin_id.clone();
+                let pinned = d.pinned;
+                list = list.child(
+                    card(self.dark)
+                        .flex()
+                        .items_center()
+                        .p_3()
+                        .gap_3()
+                        .child(
+                            icon(match d.kind {
+                                "手机" => "\u{e8ea}",
+                                "耳机" => "\u{e7f6}",
+                                "平板" => "\u{e70a}",
+                                _ => "\u{e772}",
+                            })
+                            .rounded_full()
+                            .bg(gpui::rgba(0x80808018)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(d.name.clone()),
+                                )
+                                .child(note(format!("{} · {}", d.kind, tray::device_hint(d)))),
+                        )
+                        .when(self.view.listening && !id.is_empty(), |row| {
+                            row.child(
+                                button(if pinned { "取消置顶" } else { "置顶" })
+                                    .id(("pin", i))
+                                    .on_click(cx.listener(move |p, _, _, _| {
+                                        let _ = p.cmd.try_send(Action::More(
+                                            MoreRequest::PinDevice(id.clone(), !pinned),
+                                        ));
+                                    })),
+                            )
+                        }),
+                );
+            }
+            div().flex().flex_col().flex_1().min_h(px(0.)).child(list)
+        } else {
+            self.tools(cx)
+        };
+        base(self.dark).child(nav).child(
+            div()
+                .p_6()
+                .flex()
+                .flex_col()
+                .min_w(px(0.))
+                .flex_1()
+                .gap_4()
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(24.))
+                                .child(heading),
+                        )
+                        .when(
+                            page == Features && self.selection.more_confirm.is_none(),
+                            |h| {
+                                h.child(button("刷新").id("refresh-features").on_click(
+                                    cx.listener(|p, _, _, _| {
+                                        let _ = p.cmd.try_send(Action::More(MoreRequest::Read(
+                                            Section::Settings,
+                                        )));
+                                    }),
+                                ))
+                            },
+                        ),
+                )
+                .child(content),
+        )
+    }
+}

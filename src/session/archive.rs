@@ -1,0 +1,187 @@
+use super::*;
+use std::{
+    collections::HashSet,
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use tempfile::TempDir;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+};
+use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+pub(super) struct Prepared {
+    directory: TempDir,
+    pub path: PathBuf,
+}
+impl Prepared {
+    pub(super) fn persist(self) -> PathBuf {
+        let path = self.path;
+        let _ = self.directory.keep();
+        path
+    }
+}
+struct Cancel(Arc<AtomicBool>);
+impl Drop for Cancel {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+fn check_cancel(cancel: &AtomicBool) -> Result<()> {
+    ensure!(!cancel.load(Ordering::Acquire), "已取消打包");
+    Ok(())
+}
+fn checked_metadata(path: &Path) -> Result<fs::Metadata> {
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+        "不能打包链接或重解析点"
+    );
+    Ok(metadata)
+}
+fn name(path: &Path) -> Result<String> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("请选择具体文件或文件夹")?;
+    ensure!(
+        !name.is_empty() && !matches!(name, "." | "..") && !name.contains(['/', '\\']),
+        "文件名无效"
+    );
+    Ok(name.into())
+}
+pub(super) fn needs_archive(paths: &[PathBuf]) -> bool {
+    paths.first().is_some_and(|first| {
+        paths
+            .iter()
+            .any(|p| p.is_dir() || p.parent() != first.parent())
+    })
+}
+pub(super) async fn prepare(paths: Vec<PathBuf>) -> Result<Prepared> {
+    let cancel = Cancel(Arc::new(AtomicBool::new(false)));
+    let flag = cancel.0.clone();
+    let result = tokio::task::spawn_blocking(move || create(&paths, &flag)).await?;
+    result
+}
+fn create(paths: &[PathBuf], cancel: &AtomicBool) -> Result<Prepared> {
+    ensure!(!paths.is_empty(), "请选择文件或文件夹");
+    let mut names = HashSet::new();
+    let mut entries = Vec::new();
+    for path in paths {
+        ensure!(path.is_absolute(), "请选择绝对路径");
+        let name = name(path)?;
+        ensure!(
+            names.insert(name.to_lowercase()),
+            "选取项目包含重复名称，请分开发送"
+        );
+        checked_metadata(path)?;
+        entries.push((path.clone(), name));
+    }
+    let directory = tempfile::Builder::new()
+        .prefix("XiaomiConnect-Send-")
+        .tempdir()?;
+    let absolute = directory.path().canonicalize()?;
+    for (source, _) in &entries {
+        ensure!(
+            !absolute.starts_with(source.canonicalize()?),
+            "所选目录包含打包临时目录"
+        );
+    }
+    let unique = directory
+        .path()
+        .file_name()
+        .and_then(|v| v.to_str())
+        .context("临时目录")?;
+    let path = directory.path().join(format!("{unique}.zip"));
+    let mut zip = ZipWriter::new(File::create(&path)?);
+    let options = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Stored)
+        .large_file(true);
+    let mut buffer = vec![0u8; 1024 * 1024];
+    while let Some((source, entry)) = entries.pop() {
+        check_cancel(cancel)?;
+        let metadata = checked_metadata(&source)?;
+        if metadata.is_dir() {
+            zip.add_directory(format!("{entry}/"), options)?;
+            for child in fs::read_dir(&source)? {
+                let path = child?.path();
+                let child_name = name(&path)?;
+                entries.push((path, format!("{entry}/{child_name}")));
+            }
+        } else {
+            ensure!(metadata.is_file(), "所选项目不是普通文件");
+            let mut file = OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&source)?;
+            ensure!(
+                file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+                "文件已变为链接"
+            );
+            zip.start_file(entry, options)?;
+            loop {
+                check_cancel(cancel)?;
+                let count = file.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                zip.write_all(&buffer[..count])?;
+            }
+        }
+    }
+    zip.finish()?.sync_all()?;
+    check_cancel(cancel)?;
+    Ok(Prepared { directory, path })
+}
+pub(super) fn remove(path: &Path) -> Result<()> {
+    let parent = path.parent().context("archive parent")?;
+    let directory = parent
+        .file_name()
+        .and_then(|v| v.to_str())
+        .context("archive directory")?;
+    ensure!(
+        directory.starts_with("XiaomiConnect-Send-")
+            && path.file_name().and_then(|v| v.to_str())
+                == Some(format!("{directory}.zip").as_str()),
+        "不是本程序的临时打包文件"
+    );
+    checked_metadata(parent)?;
+    checked_metadata(path)?;
+    fs::remove_file(path)?;
+    fs::remove_dir(parent)?;
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn archive_supports_folders_and_mixed_locations() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let folder = temp.path().join("folder");
+        fs::create_dir(&folder)?;
+        fs::create_dir(folder.join("empty"))?;
+        fs::write(folder.join("nested.txt"), b"abc")?;
+        let other = temp.path().join("other.txt");
+        fs::write(&other, b"def")?;
+        let paths = vec![folder, other];
+        let prepared = create(&paths, &AtomicBool::new(false))?;
+        let mut archive = zip::ZipArchive::new(File::open(&prepared.path)?)?;
+        assert!(archive.by_name("folder/empty/")?.is_dir());
+        let mut data = String::new();
+        archive
+            .by_name("folder/nested.txt")?
+            .read_to_string(&mut data)?;
+        assert_eq!(data, "abc");
+        drop(archive);
+        let path = prepared.persist();
+        remove(&path)?;
+        assert!(!path.exists());
+        Ok(())
+    }
+}

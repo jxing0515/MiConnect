@@ -1,0 +1,359 @@
+use super::*;
+use gpui::rgba;
+use managed::deploy::{self, Mode, Task};
+
+pub(super) fn handle(args: &[String]) -> bool {
+    let flag = args.get(1).map(String::as_str);
+    if flag == Some("--runtime-unpack") {
+        if args.len() != 4 {
+            std::process::exit(2);
+        }
+        if let Err(e) = deploy::unpack(
+            std::path::Path::new(&args[2]),
+            std::path::Path::new(&args[3]),
+        ) {
+            println!("{e:#}");
+            std::process::exit(1);
+        }
+        return true;
+    }
+    if flag == Some("--runtime-apply") {
+        if let Err(e) = deploy::apply(args) {
+            managed::show_error(&format!("{e:#}"));
+            std::process::exit(1);
+        }
+        return true;
+    }
+    if let Some(task) = match flag {
+        Some("--runtime-status") => Some(Task::Status),
+        Some("--runtime-self-test") => Some(Task::SelfTest),
+        Some("--runtime-verify") => Some(Task::Verify),
+        _ => None,
+    } {
+        let path = args.get(2).map(PathBuf::from);
+        match deploy::run(
+            task,
+            path.as_deref(),
+            args.get(3).is_some_and(|a| a == "--account"),
+        ) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e:#}");
+                std::process::exit(1);
+            }
+        }
+        return true;
+    }
+    if args.len() != 1 && flag != Some("--setup") {
+        return false;
+    }
+    let state = deploy::inspect();
+    if args.len() == 1 && state.ready {
+        return false;
+    }
+    gpui_platform::application()
+        .with_quit_mode(QuitMode::LastWindowClosed)
+        .run(move |cx| {
+            let mut dims = size(px(720.), px(630.));
+            if let Some(display) = cx.primary_display() {
+                let area = display.visible_bounds().size;
+                dims.width = dims.width.min(area.width - px(32.));
+                dims.height = dims.height.min(area.height - px(48.));
+            }
+            let options = WindowOptions {
+                window_background: gpui::WindowBackgroundAppearance::MicaBackdrop,
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, dims, cx))),
+                window_min_size: Some(size(px(530.), px(400.))),
+                ..Default::default()
+            };
+            let opening = cx.open_window(options, move |w, cx| {
+                w.set_window_title("MiConnect · 部署与维护");
+                let app = cx.new(|_| Setup {
+                    state,
+                    package: std::env::current_exe()
+                        .ok()
+                        .and_then(|exe| {
+                            exe.parent()
+                                .map(|dir| dir.join("XiaomiPCManager_6.0.2.47.exe"))
+                        })
+                        .filter(|p| p.is_file()),
+                    account: false,
+                    busy: None,
+                    message: String::new(),
+                    failed: false,
+                });
+                let weak = app.downgrade();
+                w.on_window_should_close(cx, move |_, cx| {
+                    weak.upgrade().is_none_or(|app| app.read(cx).busy.is_none())
+                });
+                app
+            });
+            cx.spawn(async move |cx| {
+                if let Err(e) = opening.await {
+                    managed::show_error(&format!("部署窗口打开失败：{e}"));
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
+        });
+    true
+}
+
+struct Setup {
+    state: deploy::State,
+    package: Option<PathBuf>,
+    account: bool,
+    busy: Option<Task>,
+    failed: bool,
+    message: String,
+}
+
+fn control(label: &'static str) -> gpui::Div {
+    div()
+        .flex_none()
+        .rounded(px(7.))
+        .px_4()
+        .py_2()
+        .text_size(px(14.))
+        .bg(rgba(0x8899aa21))
+        .border_1()
+        .border_color(rgba(0x88888830))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgba(0x8899aa46)))
+        .child(label)
+}
+
+impl Setup {
+    fn run(&mut self, task: Task, w: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        self.busy = Some(task);
+        self.failed = false;
+        self.message.clear();
+        cx.notify();
+        let package = self.package.clone();
+        let account = self.account;
+        let (tx, rx) = async_channel::bounded(1);
+        thread::spawn(move || {
+            let result = deploy::run(task, package.as_deref(), account);
+            let _ = tx.send_blocking(result);
+        });
+        cx.spawn_in(w, async move |this, cx| {
+            let result = rx
+                .recv()
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("维护进程意外退出")));
+            let _ = this.update_in(cx, |s, w, cx| {
+                s.busy = None;
+                s.failed = result.is_err();
+                if task == Task::Download && !s.failed {
+                    s.package = None;
+                }
+                s.message = match result {
+                    Ok(_) if task == Task::Verify => {
+                        "安装包校验通过。已检查版本、组件清单与签名，未注册服务。".into()
+                    }
+                    Ok(text) if task == Task::Status => text
+                        .replace("Stopped Manual", "已停止 · 手动")
+                        .replace("Running Manual", "运行中 · 手动"),
+                    Ok(text) => text,
+                    Err(e) => format!("{e:#}"),
+                };
+                s.state = deploy::inspect();
+                w.activate_window();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn action(&self, task: Task, primary: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        control(task.label())
+            .id(task.label())
+            .when(primary, |d| {
+                d.bg(rgb(0x0067c0))
+                    .text_color(rgb(0xffffff))
+                    .hover(|s| s.bg(rgb(0x075aa5)))
+            })
+            .on_click(cx.listener(move |s, _, w, cx| s.run(task, w, cx)))
+    }
+}
+
+impl Render for Setup {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let dark = matches!(
+            w.appearance(),
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        );
+        let card = || {
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_4()
+                .rounded(px(12.))
+                .bg(rgba(if dark { 0xffffff12 } else { 0xffffffaf }))
+                .border_1()
+                .border_color(rgba(0x88888826))
+        };
+        let row = || div().flex().items_center().gap_2().flex_wrap();
+        let heading = |label: &'static str| {
+            div()
+                .text_size(px(16.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(label)
+        };
+        let (title, hint) = match self.state.mode {
+            Mode::Fresh => (
+                "尚未安装互联运行时",
+                "下载原厂包或选择本地 EXE，再安装六项手动服务。安装不包含硬件驱动。",
+            ),
+            Mode::External if self.state.ready => (
+                "正在使用已有运行时",
+                "当前服务由其他软件管理。可直接双击程序使用，维护工具不会覆盖或卸载它们。",
+            ),
+            Mode::External => (
+                "外部运行时缺少必要文件",
+                "请使用原安装程序修复。此处不修改其他软件的服务。",
+            ),
+            Mode::Owned if self.state.ready => (
+                "已安装自管运行时",
+                "修复会保留上一版目录。卸载只清理自管服务和清单中未改动的文件。",
+            ),
+            Mode::Owned => (
+                "自管运行时需要修复",
+                "请选择对应版本的原厂包，再点击修复运行时。",
+            ),
+            Mode::Conflict => (
+                "现有服务或目录冲突",
+                "请检查运行时了解服务路径。为避免覆盖其他软件，已停用安装和卸载。",
+            ),
+        };
+        let mut root = div()
+            .size_full()
+            .font_family("Microsoft YaHei UI")
+            .text_size(px(14.))
+            .text_color(rgb(if dark { 0xf6f7fa } else { 0x20232a }))
+            .bg(rgba(if dark { 0x19233956 } else { 0xe4effc76 }))
+            .id("setup-body")
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .p_6()
+            .child(
+                div()
+                    .text_size(px(25.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("部署与维护"),
+            )
+            .child(
+                card()
+                    .child(
+                        row()
+                            .child(dot(if self.state.ready { 0x20b578 } else { 0xdf9b38 }))
+                            .child(heading(title))
+                            .child(div().flex_1())
+                            .child(format!("已注册 {}/6 项服务", self.state.registered)),
+                    )
+                    .when_some(self.state.root, |d, path| {
+                        d.child(div().text_size(px(12.)).opacity(0.8).child(path))
+                    })
+                    .child(hint),
+            );
+        if let Some(task) = self.busy {
+            return root.child(card().child(heading(task.label())).child(match task {
+                Task::Verify => {
+                    "正在隔离解包、校验签名并生成文件清单。可能需要几分钟，请勿关闭窗口。"
+                }
+                Task::Install | Task::Repair | Task::Uninstall => {
+                    "请核对管理员授权及操作确认窗口，完成前请勿关闭程序。"
+                }
+                Task::Download => "正在从小米服务器下载约 770 MiB 并核验安装包。",
+                _ => "正在检查服务与安装记录，请稍候。",
+            }));
+        }
+        let label = self
+            .package
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| {
+                if deploy::cached_package().is_some() {
+                    "已找到本机下载缓存".into()
+                } else {
+                    "尚未选择安装包，可从小米下载或选择本地 EXE".into()
+                }
+            });
+        let source = card()
+            .child(heading("小米电脑管家 6.0.2.47"))
+            .child(div().text_size(px(13.)).opacity(0.8).child(label))
+            .child(
+                row()
+                    .child(
+                        control("选择本地包")
+                            .id("select-package")
+                            .on_click(cx.listener(|s, _, w, cx| {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("原厂安装包", &["exe"])
+                                    .pick_file()
+                                {
+                                    s.package = Some(path);
+                                    s.message.clear();
+                                }
+                                w.activate_window();
+                                cx.notify();
+                            })),
+                    )
+                    .child(self.action(Task::Download, false, cx))
+                    .child(self.action(Task::Verify, false, cx))
+                    .when(self.package.is_some(), |r| {
+                        r.child(control("改用缓存").id("cache").on_click(cx.listener(
+                            |s, _, _, cx| {
+                                s.package = None;
+                                s.message.clear();
+                                cx.notify();
+                            },
+                        )))
+                    }),
+            )
+            .when(self.state.mode == Mode::Fresh, |d| {
+                d.child(
+                    row()
+                        .child(
+                            control(if self.account {
+                                "✓  附带账号服务"
+                            } else {
+                                "添加账号服务"
+                            })
+                            .id("account")
+                            .when(self.account, |d| {
+                                d.bg(rgb(0x0067c0)).text_color(rgb(0xffffff))
+                            })
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.account = !s.account;
+                                cx.notify();
+                            })),
+                        )
+                        .child("可选 MiService，不迁移账号"),
+                )
+            });
+        root = root.child(source);
+        let mut commands = row().child(self.action(Task::Status, false, cx));
+        for task in [Task::Install, Task::Repair, Task::Uninstall] {
+            if task.allowed(self.state.mode) {
+                commands = commands.child(self.action(task, task != Task::Uninstall, cx));
+            }
+        }
+        root = root.child(commands);
+        if !self.message.is_empty() {
+            root = root.child(
+                card()
+                    .when(self.failed, |c| c.border_color(rgb(0xd76553)))
+                    .child(div().text_size(px(13.)).child(self.message.clone())),
+            );
+        }
+        root
+    }
+}

@@ -1,0 +1,451 @@
+//! Runtime maintenance only. Normal tray startup stays on native SCM.
+use super::*;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use std::{
+    io::Write,
+    os::windows::process::CommandExt,
+    path::PathBuf,
+    process::{Command, Stdio},
+};
+use winreg::{RegKey, enums::HKEY_LOCAL_MACHINE};
+
+const SCRIPT: &str = include_str!("../../scripts/Manage-Runtime.ps1");
+const MARKER: &str = ".xiaomiconnect-runtime.json";
+
+fn safe_member(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains(':')
+        && name.split(['/', '\\']).all(|s| {
+            !s.is_empty()
+                && !s.ends_with(['.', ' '])
+                && Path::new(s)
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+        })
+}
+
+/// Expand only the known parts into their fixed subdirectories of a fresh staging area.
+pub fn unpack(packed: &Path, folder: &Path) -> Result<()> {
+    use sevenz_rust2::{ArchiveReader, Password};
+    use std::{fs, os::windows::fs::MetadataExt};
+    let stage = packed.parent().context("missing stage")?;
+    let id = stage
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("stage name")?;
+    let token = id
+        .strip_prefix(".stage-")
+        .or_else(|| id.strip_prefix("XiaomiConnect-verify-"))
+        .context("unexpected stage")?;
+    ensure!(
+        packed.is_absolute() && token.len() == 32 && token.bytes().all(|x| x.is_ascii_hexdigit()),
+        "invalid stage"
+    );
+    let file = packed
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("missing part")?;
+    let relative = folder.strip_prefix(stage)?;
+    ensure!(
+        matches!(
+            (file, relative.to_str()),
+            ("main.7z", Some("files" | r"files\MiService"))
+                | ("shellExt.7z", Some(r"files\MiSmartShare"))
+                | ("dependences.7z", Some(""))
+                | ("vc2015.7z", Some(r"files\MiService"))
+        ),
+        "unexpected part or destination"
+    );
+    for dir in folder.ancestors() {
+        ensure!(
+            fs::symlink_metadata(dir)?.file_attributes() & 0x400 == 0,
+            "linked destination"
+        );
+    }
+    let mut reader = ArchiveReader::open(packed, Password::empty())?;
+    let mut remaining = 8u64 << 30;
+    reader.for_each_entries(|entry, data| {
+        if file == "dependences.7z" && entry.name != "MiService2_Setup.exe" {
+            return Ok(true);
+        }
+        let name = entry.name.trim_end_matches(['/', '\\']);
+        if entry.is_anti_item
+            || !safe_member(name)
+            || entry.windows_attributes & 0x400 != 0
+            || entry.size > remaining
+        {
+            return Err(io::Error::other(format!("invalid archive member {}", entry.name)).into());
+        }
+        remaining -= entry.size;
+        let path = folder.join(name);
+        let parent = if entry.is_directory {
+            path.as_path()
+        } else {
+            path.parent().unwrap()
+        };
+        let mut dir = folder.to_owned();
+        for part in parent.strip_prefix(folder).map_err(io::Error::other)? {
+            dir.push(part);
+            if let Err(e) = fs::create_dir(&dir)
+                && e.kind() != io::ErrorKind::AlreadyExists
+            {
+                return Err(e.into());
+            }
+            let meta = fs::symlink_metadata(&dir)?;
+            if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {
+                return Err(io::Error::other("invalid directory").into());
+            }
+        }
+        if !entry.is_directory {
+            let mut dest = fs::File::create_new(&path)
+                .map_err(|e| io::Error::new(e.kind(), format!("{name}: {e}")))?;
+            if io::copy(data, &mut dest)? != entry.size {
+                return Err(io::Error::other("truncated member").into());
+            }
+        }
+        Ok(true)
+    })?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Fresh,
+    Owned,
+    External,
+    Conflict,
+}
+
+pub struct State {
+    pub mode: Mode,
+    pub registered: usize,
+    pub ready: bool,
+    pub root: Option<&'static str>,
+}
+
+fn classify(paths: &[Option<String>], marker: bool, occupied: bool) -> Mode {
+    if paths.iter().all(Option::is_none) && !occupied && !marker {
+        return Mode::Fresh;
+    }
+    let matches = |root: &str, partial: bool| {
+        paths.iter().zip(SPECS.iter()).all(|(p, s)| match p {
+            None => partial,
+            Some(v) => v.trim().eq_ignore_ascii_case(&expected_image_path(root, s)),
+        })
+    };
+    if marker && matches(ROOTS[0], true) {
+        Mode::Owned
+    } else if !marker && ROOTS[1..].iter().any(|root| matches(root, false)) {
+        Mode::External
+    } else {
+        Mode::Conflict
+    }
+}
+
+pub fn inspect() -> State {
+    let hive = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let paths = SPECS.map(|s| {
+        match hive.open_subkey(format!(r"SYSTEM\CurrentControlSet\Services\{}", s.name)) {
+            Ok(k) => Some(k.get_value::<String, _>("ImagePath").unwrap_or_default()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => Some(String::new()),
+        }
+    });
+    let local = Path::new(ROOTS[0]);
+    let mode = classify(
+        &paths,
+        local.join(MARKER).is_file(),
+        local.try_exists().unwrap_or(true),
+    );
+    let registered = paths.iter().flatten().count();
+    let root = match mode {
+        Mode::Owned => Some(ROOTS[0]),
+        Mode::External => paths[0].as_deref().and_then(resolve_runtime),
+        _ => None,
+    };
+    let ready = registered == SPECS.len()
+        && root.is_some_and(|r| {
+            let dir = Path::new(r);
+            dir.join(HOST_FILE).is_file()
+                && dir.join("XiaomiHost.exe").is_file()
+                && SPECS.iter().all(|s| dir.join(s.relative).is_file())
+        });
+    State {
+        mode,
+        registered,
+        ready,
+        root,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Task {
+    Status,
+    Download,
+    Verify,
+    SelfTest,
+    Install,
+    Repair,
+    Uninstall,
+}
+impl Task {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Status => "检查运行时",
+            Self::Download => "下载原厂包",
+            Self::Verify => "校验安装包",
+            Self::SelfTest => "模拟自测",
+            Self::Install => "安装运行时",
+            Self::Repair => "修复运行时",
+            Self::Uninstall => "卸载运行时",
+        }
+    }
+    fn changes(self) -> bool {
+        matches!(self, Self::Install | Self::Repair | Self::Uninstall)
+    }
+    pub fn allowed(self, mode: Mode) -> bool {
+        match self {
+            Self::Install => mode == Mode::Fresh,
+            Self::Repair | Self::Uninstall => mode == Mode::Owned,
+            _ => true,
+        }
+    }
+}
+
+// The command text is fixed. File names are data, never interpolated into PowerShell.
+const RUN: &str = r#"
+$ErrorActionPreference='Stop'
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+try {
+  $stream=[IO.StreamReader]::new([Console]::OpenStandardInput(),[Text.Encoding]::UTF8)
+  $maintenance=[ScriptBlock]::Create($stream.ReadToEnd())
+  & $maintenance -Action $env:XC_TASK -Package $env:XC_PACKAGE -Account:($env:XC_ACCOUNT -eq '1') -MaintenancePids ([int[]]($env:XC_PIDS -split ',')) -Extractor $env:XC_EXTRACTOR -Confirm:$false
+} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
+"#;
+fn execute(task: Task, package: Option<&Path>, account: bool, parent: u32) -> Result<String> {
+    let mut cmd = Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+    cmd.current_dir(r"C:\Windows\System32")
+        .creation_flags(0x08000000)
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", RUN])
+        .env("XC_TASK", format!("{task:?}"))
+        .env("XC_EXTRACTOR", std::env::current_exe()?)
+        .env("XC_PACKAGE", package.unwrap_or(Path::new("")))
+        .env("XC_ACCOUNT", if account { "1" } else { "0" })
+        .env("XC_PIDS", format!("{parent},{}", std::process::id()))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd.env(
+        "PSModulePath",
+        r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules",
+    );
+    let mut child = cmd.spawn().context("无法打开 Windows PowerShell 5.1")?;
+    let written = child
+        .stdin
+        .take()
+        .context("缺少维护输入管道")?
+        .write_all(SCRIPT.as_bytes());
+    let output = child.wait_with_output()?;
+    let msg = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !output.status.success() {
+        bail!(
+            "{}失败\n{}\n{}",
+            task.label(),
+            String::from_utf8_lossy(&output.stderr).trim(),
+            msg
+        );
+    }
+    written?;
+    ensure!(!msg.is_empty(), "没有收到维护结果");
+    Ok(msg)
+}
+
+pub fn cached_package() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|p| p.join(r"XiaomiConnect\Downloads\XiaomiPCManager-6.0.2.47.exe"))
+        .filter(|p| p.is_file())
+}
+
+fn check_package(path: &Path) -> Result<()> {
+    let mut components = path.components();
+    ensure!(
+        matches!(components.next(),Some(std::path::Component::Prefix(p)) if matches!(p.kind(),std::path::Prefix::Disk(_)))
+            && path.is_absolute()
+            && path
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("exe")),
+        "请选择本地磁盘上的原厂 EXE 文件"
+    );
+    let meta = path.metadata().context("无法读取原厂包，请重新选择")?;
+    ensure!(
+        meta.is_file() && (1..=2_147_483_648).contains(&meta.len()),
+        "原厂包为空、过大或不是文件"
+    );
+    Ok(())
+}
+
+pub fn run(task: Task, package: Option<&Path>, account: bool) -> Result<String> {
+    let pid = std::process::id();
+    let mut resolved = None;
+    if matches!(task, Task::Verify | Task::Install | Task::Repair) {
+        let file = package
+            .map(Path::to_path_buf)
+            .or_else(cached_package)
+            .context("未找到安装包。请先下载原厂包，或选择本地 6.0.2.47 EXE。")?;
+        check_package(&file)?;
+        verify_signed_file(&file).context("原厂包签名或发布者校验失败")?;
+        resolved = Some(file);
+    }
+    let package = resolved.as_deref();
+    if !task.changes() {
+        return execute(task, package, account, pid);
+    }
+    ensure!(task.allowed(inspect().mode), "部署状态已变化，请重新检查");
+    let data = match package {
+        Some(p) => URL_SAFE_NO_PAD.encode(p.to_str().context("路径编码无效")?),
+        None => "-".to_string(),
+    };
+    let args = format!(
+        "--runtime-apply {task:?} {pid} {} {} {data}",
+        process_created(pid)?,
+        u8::from(account)
+    );
+    let proc = shell_execute_elevated(&std::env::current_exe()?, &args)?;
+    let handle = proc.as_raw_handle() as HANDLE;
+    let mut code = 0;
+    ensure!(
+        unsafe { WaitForSingleObject(handle, u32::MAX) } == WAIT_OBJECT
+            && unsafe { GetExitCodeProcess(handle, &mut code) } != 0,
+        "无法确认维护结果，请重新检查"
+    );
+    ensure!(code == 0, "维护未完成，详情见管理员窗口");
+    let state = inspect();
+    ensure!(
+        if task == Task::Uninstall {
+            state.registered == 0 && state.mode == Mode::Fresh
+        } else {
+            state.mode == Mode::Owned && state.ready
+        },
+        "服务或文件复查未通过，请检查运行时"
+    );
+    Ok(if task == Task::Uninstall {
+        "已移除自管运行时。用户文件、下载缓存和历史备份已保留。"
+    } else {
+        "运行时已部署。关闭此窗口后，双击程序即可启动。"
+    }
+    .into())
+}
+
+pub fn apply(args: &[String]) -> Result<()> {
+    ensure!(
+        args.len() == 7 && args[1] == "--runtime-apply",
+        "维护参数无效"
+    );
+    let task = match args[2].as_str() {
+        "Install" => Task::Install,
+        "Repair" => Task::Repair,
+        "Uninstall" => Task::Uninstall,
+        _ => bail!("未知维护操作"),
+    };
+    let pid = args[3].parse()?;
+    let _owner = open_owner(pid, args[4].parse()?)?;
+    ensure!(task.allowed(inspect().mode), "无法操作外部或冲突的运行时");
+    let account = args[5] == "1" && task == Task::Install;
+    let path = if args[6] == "-" {
+        None
+    } else {
+        let path = PathBuf::from(String::from_utf8(URL_SAFE_NO_PAD.decode(&args[6])?)?);
+        check_package(&path)?;
+        Some(path)
+    };
+    ensure!(
+        path.is_some() == (task != Task::Uninstall),
+        "维护操作与安装包参数不匹配"
+    );
+    let detail = match task {
+        Task::Uninstall => {
+            "将注销本程序管理的服务并删除清单中未修改的文件。请提前移除自启动及资源管理器菜单。"
+        }
+        Task::Repair => "将重新部署并补齐缺失服务，旧目录保留为备份。",
+        _ if account => "将安装六项手动服务和可选的 MiService 账号服务。",
+        _ => "将安装六项手动服务，不安装驱动或账号组件。",
+    };
+    let source = if task == Task::Uninstall {
+        String::new()
+    } else {
+        format!(
+            "\n安装包：{}",
+            path.as_ref()
+                .map_or_else(|| "本机下载缓存".into(), |p| p.display().to_string())
+        )
+    };
+    let confirmed = rfd::MessageDialog::new()
+        .set_title(task.label())
+        .set_description(format!("{detail}\n目录：{}{source}\n是否继续？", ROOTS[0]))
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .show();
+    ensure!(confirmed == rfd::MessageDialogResult::Yes, "已取消维护");
+    let message = execute(task, path.as_deref(), account, pid)?;
+    rfd::MessageDialog::new()
+        .set_title(task.label())
+        .set_description(message)
+        .show();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn archives_only_allow_relative_members() {
+        assert!(safe_member(r"MiSmartShare\handoff\handoff_svc.exe"));
+        for bad in [
+            "../x",
+            "x/../y",
+            "/etc",
+            r"C:\tmp",
+            "x:stream",
+            "x./y",
+            r"\\server\share",
+        ] {
+            assert!(!safe_member(bad));
+        }
+    }
+    #[test]
+    fn rejects_nonlocal_and_empty_packages() {
+        for file in [r"\\server\install\app.exe", r"app.exe", r"C:\install.zip"] {
+            assert!(check_package(Path::new(file)).is_err());
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("empty.exe");
+        std::fs::write(&path, []).unwrap();
+        assert!(check_package(&path).is_err());
+    }
+    #[test]
+    fn deployment_never_adopts_foreign_or_unmarked_services() {
+        let mut paths = SPECS.map(|_| None);
+        assert_eq!(classify(&paths, false, false), Mode::Fresh);
+        assert_eq!(classify(&paths, false, true), Mode::Conflict);
+        paths = SPECS.map(|s| Some(expected_image_path(ROOTS[1], &s)));
+        assert_eq!(classify(&paths, false, false), Mode::External);
+        paths[2] = None;
+        assert_eq!(classify(&paths, false, false), Mode::Conflict);
+        assert_eq!(classify(&paths, true, true), Mode::Conflict);
+        paths = SPECS.map(|s| Some(expected_image_path(ROOTS[0], &s)));
+        assert_eq!(classify(&paths, false, true), Mode::Conflict);
+        paths[1] = None;
+        assert_eq!(classify(&paths, true, true), Mode::Owned);
+        for t in [Task::Install, Task::Repair, Task::Uninstall] {
+            assert!(!t.allowed(Mode::External) && !t.allowed(Mode::Conflict));
+        }
+    }
+    #[test]
+    fn embedded_runtime_transaction() {
+        assert!(
+            run(Task::SelfTest, None, false)
+                .unwrap()
+                .contains("transaction tests passed")
+        );
+    }
+}

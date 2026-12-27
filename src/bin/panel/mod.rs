@@ -1,0 +1,1062 @@
+use super::*;
+use session::{ReceiveScope, Request, Target};
+use std::path::PathBuf;
+mod fluent;
+mod more;
+pub(super) use fluent::SettingsPage;
+mod name_field;
+mod share;
+
+#[derive(Clone, Copy, PartialEq, Default)]
+pub enum Page {
+    #[default]
+    Devices,
+    Share,
+    Clips,
+    Controls,
+    More,
+}
+
+#[derive(Default)]
+pub struct Selection {
+    pub page: Page,
+    pub(crate) route: fluent::Route,
+    pub picking: bool,
+    confirm: Option<(String, session::Control)>,
+    files: Vec<PathBuf>,
+    target: Option<Target>,
+    answer: Option<(session::Incoming, bool)>,
+    clip_delete: Option<session::Clip>,
+    clip_paste: Option<session::Clip>,
+    share_confirm: Option<(String, Request)>,
+    pub more_section: session::Section,
+    pub(super) feature_tab: usize,
+    more_confirm: Option<(String, session::MoreRequest)>,
+    name_editor: Option<(String, gpui::Entity<name_field::NameField>)>,
+    key_focus: Option<gpui::FocusHandle>,
+    shortcut: Option<(u8, String, Option<&'static str>)>,
+    cast_code: String,
+}
+impl Selection {
+    pub(super) fn dismiss_on_blur(&self) -> bool {
+        // External drag starts in another window, before GPUI receives DragEnter.
+        !self.picking && self.page != Page::Share
+    }
+    fn picked_target(&mut self, recipient: Option<Target>, online: &[Target]) {
+        self.target = recipient.filter(|to| self.page == Page::Share && online.contains(to));
+    }
+
+    fn ready(&self, online: &[Target]) -> bool {
+        self.page == Page::Share
+            && !self.picking
+            && !self.files.is_empty()
+            && self.target.as_ref().is_some_and(|to| online.contains(to))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn share_stays_open_before_drag_and_home_dismisses_normally() {
+    let mut s = Selection::default();
+    assert!(s.dismiss_on_blur());
+    s.page = Page::Share;
+    assert!(!s.dismiss_on_blur());
+    s.files.push("example.txt".into());
+    assert!(!s.dismiss_on_blur());
+    s.page = Page::Devices;
+    assert!(s.dismiss_on_blur());
+    s.picking = true;
+    assert!(!s.dismiss_on_blur());
+}
+
+#[cfg(test)]
+#[test]
+fn recipient_first_requires_files_and_a_current_match() {
+    let phone = Target {
+        id: 7,
+        name: "K50".into(),
+    };
+    let online = std::slice::from_ref(&phone);
+    let mut s = Selection {
+        page: Page::Share,
+        ..Default::default()
+    };
+    s.picked_target(Some(phone.clone()), online);
+    assert!(!s.ready(online));
+    s.files.push("test.txt".into());
+    assert!(s.ready(online));
+    assert!(!s.ready(&[]));
+    assert!(!s.ready(&[Target {
+        id: 7,
+        name: "renamed".into()
+    }]));
+    s.picking = true;
+    assert!(!s.ready(online));
+}
+
+#[cfg(test)]
+#[test]
+fn picker_keeps_files_but_never_redirects_to_a_different_receiver() {
+    let phone = Target {
+        id: 7,
+        name: "测试手机".into(),
+    };
+    let mut s = Selection {
+        page: Page::Share,
+        files: vec!["test.txt".into()],
+        ..Default::default()
+    };
+    s.picked_target(Some(phone.clone()), std::slice::from_ref(&phone));
+    assert!(s.target.as_ref() == Some(&phone));
+    for list in [
+        vec![],
+        vec![Target {
+            id: 8,
+            ..phone.clone()
+        }],
+        vec![Target {
+            id: 7,
+            name: "changed".into(),
+        }],
+    ] {
+        s.picked_target(Some(phone.clone()), &list);
+        assert!(s.target.is_none());
+        assert_eq!(s.files.len(), 1);
+    }
+}
+
+fn layer(dark: bool) -> gpui::Rgba {
+    gpui::rgba(if dark { 0xffffff13 } else { 0xffffffbc })
+}
+fn note(text: impl Into<gpui::SharedString>) -> gpui::Div {
+    div().text_size(px(12.)).opacity(0.76).child(text.into())
+}
+fn button(text: impl Into<gpui::SharedString>) -> gpui::Div {
+    div()
+        .flex_none()
+        .px_3()
+        .py_2()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(gpui::rgba(0x88888844))
+        .bg(gpui::rgba(0x8ca5c31c))
+        .text_size(px(13.))
+        .cursor_pointer()
+        .hover(|s| s.bg(gpui::rgba(0x8ca5c348)))
+        .child(text.into())
+}
+impl Drop for Panel {
+    fn drop(&mut self) {
+        if let Some(page) = self.settings {
+            if page == SettingsPage::Receive {
+                let _ = self.cmd.try_send(Action::Tool(Request::Receiver(false)));
+            }
+            return;
+        }
+        if self.selection.page == Page::More {
+            let _ = self
+                .cmd
+                .try_send(Action::More(session::MoreRequest::CloseCastWindows));
+        }
+        if self.selection.page != Page::Devices {
+            let _ = self.cmd.try_send(Action::Tool(Request::Close));
+        }
+    }
+}
+impl Panel {
+    pub(super) fn disconnect(&mut self) {
+        self.selection.confirm = None;
+        self.selection.answer = None;
+        self.selection.target = None;
+        self.selection.share_confirm = None;
+        self.selection.more_confirm = None;
+        self.selection.name_editor = None;
+        self.selection.clip_delete = None;
+        self.selection.clip_paste = None;
+        self.selection.shortcut = None;
+        self.selection.cast_code.clear();
+        self.paste_target = None;
+    }
+    pub(super) fn drop_files(
+        &mut self,
+        paths: impl Iterator<Item = PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut files = self.selection.files.clone();
+        let before = files.len();
+        for path in paths.filter(|p| p.is_absolute()) {
+            if !files.contains(&path) {
+                files.push(path)
+            }
+        }
+        if files.len() > before {
+            let recipient = self.selection.target.clone();
+            self.set_send_files(files, cx);
+            self.selection
+                .picked_target(recipient, &self.view.tools.targets);
+        }
+    }
+    pub(super) fn set_send_files(&mut self, files: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.navigate(Page::Share, cx);
+        self.selection.files = files;
+        self.selection.name_editor = None;
+        self.selection.target = None;
+        self.selection.answer = None;
+        self.selection.share_confirm = None;
+        cx.notify();
+    }
+    pub fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
+        if self.selection.page == page || self.selection.picking {
+            return;
+        }
+        if self.selection.page == Page::More {
+            let _ = self
+                .cmd
+                .try_send(Action::More(session::MoreRequest::CloseCastWindows));
+        }
+        let more_section = self.selection.more_section;
+        self.selection = Selection {
+            page,
+            more_section,
+            ..Default::default()
+        };
+        let request = match page {
+            Page::Devices | Page::Controls | Page::More => Request::Close,
+            Page::Share => Request::Share,
+            Page::Clips => Request::Clipboard,
+        };
+        let _ = self.cmd.try_send(Action::Tool(request));
+        if page == Page::Controls {
+            let _ = self.cmd.try_send(Action::Control(session::Control::Read));
+        }
+        if page == Page::More {
+            let _ = self.cmd.try_send(Action::More(session::MoreRequest::Read(
+                self.selection.more_section,
+            )));
+        }
+        cx.notify();
+    }
+    fn pick_paths(&mut self, w: &mut Window, cx: &mut Context<Self>, folders: bool) {
+        if self.selection.picking {
+            return;
+        }
+        let recipient = self.selection.target.clone();
+        self.selection.picking = true;
+        cx.notify();
+        let (tx, rx) = async_channel::bounded(1);
+        thread::spawn(move || {
+            let dialog = rfd::FileDialog::new().set_title(if folders {
+                "选择要发送的文件夹"
+            } else {
+                "选择要发送的文件"
+            });
+            let picked = if folders {
+                dialog.pick_folders()
+            } else {
+                dialog.pick_files()
+            };
+            let _ = tx.send_blocking(picked);
+        });
+        cx.spawn_in(w, async move |this, cx| {
+            let picked = rx.recv().await.ok().flatten();
+            let _ = this.update_in(cx, |p, w, cx| {
+                p.selection.picking = false;
+                if let Some(files) = picked {
+                    if !p.selection.files.is_empty() {
+                        for path in files {
+                            if !p.selection.files.contains(&path) {
+                                p.selection.files.push(path);
+                            }
+                        }
+                    } else {
+                        p.selection.files = files;
+                    }
+                    p.selection.picked_target(recipient, &p.view.tools.targets);
+                }
+                w.activate_window();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    pub(super) fn check_editor(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        use gpui::EntityInputHandler;
+        let base = std::env::temp_dir();
+        let one = base.join("MiConnect-test-A");
+        let two = base.join("MiConnect-test-B");
+        self.drop_files([one.clone(), one.clone(), two.clone()].into_iter(), cx);
+        let merged = self.selection.files == [one, two];
+        self.selection.files.clear();
+        self.edit_receiver("本机".into(), w, cx);
+        let field = self.selection.name_editor.as_ref().unwrap().1.clone();
+        field.update(cx, |input, cx| {
+            input.replace_text_in_range(None, "A📱B", w, cx);
+            input.replace_and_mark_text_in_range(Some(1..3), "拼", Some(1..1), w, cx);
+            if input.value().is_some() {
+                return false;
+            }
+            input.replace_text_in_range(None, "手机", w, cx);
+            merged && input.value().as_deref() == Some("A手机B")
+        })
+    }
+    fn edit_receiver(&mut self, previous: String, w: &mut Window, cx: &mut Context<Self>) {
+        let field = cx.new(|cx| name_field::NameField::new(previous.clone(), cx));
+        field.read(cx).focus.clone().focus(w, cx);
+        self.selection.name_editor = Some((previous, field));
+        cx.notify();
+    }
+    fn pick_receive_folder(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.selection.picking {
+            return;
+        }
+        let Some(previous) = self.view.tools.download_folder.clone() else {
+            return;
+        };
+        self.selection.picking = true;
+        let (tx, rx) = async_channel::bounded(1);
+        let initial = previous.clone();
+        thread::spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .set_title("选择互传接收目录")
+                .set_directory(initial)
+                .pick_folder();
+            let _ = tx.send_blocking(picked);
+        });
+        cx.spawn_in(w, async move |this, cx| {
+            let picked = rx.recv().await.ok().flatten();
+            let _ = this.update_in(cx, |p, w, cx| {
+                p.selection.picking = false;
+                if let Some(path) = picked {
+                    p.selection.share_confirm = Some((
+                        format!("将互传接收目录更改为 {}？", path.display()),
+                        Request::SetDownloadFolder(previous, path),
+                    ));
+                }
+                w.activate_window();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    pub fn tools(&self, cx: &mut Context<Self>) -> gpui::Div {
+        if self.selection.page == Page::More {
+            return self.more(cx);
+        }
+        if self.selection.page == Page::Controls {
+            return self.controls(cx);
+        }
+        let t = &self.view.tools;
+        let share = self.selection.page == Page::Share;
+        let receiver = self.settings == Some(SettingsPage::Receive);
+        let mut list = div()
+            .id(if share { "share-list" } else { "clips-list" })
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .overflow_y_scroll();
+        let mut footer = None;
+        let mut header = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(if receiver {
+                "接收选项"
+            } else if share {
+                "附近设备"
+            } else {
+                "跨设备历史记录"
+            }));
+        header = header.child(button("刷新").id("refresh-tool").on_click(cx.listener(
+            move |p, _, _, _| {
+                let _ = p.cmd.try_send(Action::Tool(if receiver {
+                    Request::Receiver(true)
+                } else if share {
+                    Request::Share
+                } else {
+                    Request::Clipboard
+                }));
+            },
+        )));
+        if share {
+            if let Some((_, field)) = &self.selection.name_editor {
+                list=list.child(note("输入新的接收名称（1–128 字符），【】表示选区")).child(field.clone())
+                    .child(note(t.receiver_note.clone()))
+                    .child(div().flex().gap_2().child(button("取消").id("name-back").on_click(cx.listener(|p,_,_,cx|{
+                        p.selection.name_editor=None;cx.notify();
+                    }))).child(button("下一步").id("name-save").on_click(cx.listener(|p,_,_,cx|{
+                        if let Some((previous,input))=p.selection.name_editor.clone(){
+                            if let Some(requested)=input.read(cx).value().filter(|v|v!=&previous){
+                                p.selection.name_editor=None;
+                                p.selection.share_confirm=Some((format!("将接收名称从「{previous}」改为「{requested}」？"),Request::SetReceiverName{previous,requested}));
+                            }else{p.view.tools.receiver_note="请完成输入并填写不同的有效名称".into();}
+                            cx.notify();
+                        }
+                    }))));
+            } else if let Some((question, _)) = &self.selection.share_confirm {
+                list = list.child(note(question.clone())).child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            button("返回")
+                                .id("share-confirm-back")
+                                .on_click(cx.listener(|p, _, _, cx| {
+                                    p.selection.share_confirm = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(button("确认").id("share-confirm-yes").on_click(cx.listener(
+                            |p, _, _, cx| {
+                                if let Some((_, request)) = p.selection.share_confirm.take() {
+                                    let _ = p.cmd.try_send(Action::Tool(request));
+                                    cx.notify();
+                                }
+                            },
+                        ))),
+                );
+            } else if receiver {
+                if t.receiver_name.is_none()
+                    && t.receive_scope.is_none()
+                    && t.download_folder.is_none()
+                    && t.receiver_note.is_empty()
+                {
+                    list = list.child(fluent::card(self.dark).p_4().child(fluent::identity(
+                        "\u{e896}",
+                        "等待接收信息".into(),
+                        "若长时间没有显示，请点击刷新。".into(),
+                        self.dark,
+                    )));
+                }
+                if !t.share_note.is_empty() {
+                    list = list.child(note(t.share_note.clone()));
+                }
+                if !t.receiver_note.is_empty() {
+                    list = list.child(note(t.receiver_note.clone()).flex_none());
+                }
+                if let Some(name) = t.receiver_name.clone() {
+                    let mut row = fluent::card(self.dark)
+                        .p_4()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().min_w(px(0.)).child(fluent::identity(
+                            "\u{e770}",
+                            "接收名称".into(),
+                            name.clone(),
+                            self.dark,
+                        )));
+                    let previous = name.clone();
+                    row = row.child(button("自定义").id("receiver-custom").on_click(
+                        cx.listener(move |p, _, w, cx| p.edit_receiver(previous.clone(), w, cx)),
+                    ));
+                    if std::env::var("COMPUTERNAME").is_ok() {
+                        let current = name.clone();
+                        row = row.child(
+                            button("使用电脑名").id("receiver-computer-name").on_click(
+                                cx.listener(move |p, _, _, cx| {
+                                    let Ok(computer) = std::env::var("COMPUTERNAME") else {
+                                        return;
+                                    };
+                                    let computer = computer.trim().to_owned();
+                                    if computer.is_empty()
+                                        || p.view.tools.receiver_name.as_deref()
+                                            == Some(computer.as_str())
+                                    {
+                                        p.view.tools.receiver_note =
+                                            "电脑名称为空或与当前接收名称相同".into();
+                                    } else {
+                                        p.selection.share_confirm = Some((
+                                            format!(
+                                                "将本机小米互传接收名称从“{current}”改为电脑名“{computer}”？"
+                                            ),
+                                            Request::SetReceiverName { previous:current.clone(), requested:computer },
+                                        ));
+                                    }
+                                    cx.notify();
+                                }),
+                            ),
+                        );
+                    }
+                    list = list.child(row);
+                }
+                if let Some(current) = t.receive_scope {
+                    let mut ranges = div().flex().gap_1().flex_wrap().flex_none();
+                    for scope in [
+                        ReceiveScope::Off,
+                        ReceiveScope::Account,
+                        ReceiveScope::Everyone,
+                    ] {
+                        if current == scope {
+                            ranges = ranges.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(8.))
+                                    .text_size(px(13.))
+                                    .bg(rgb(0x0067c0))
+                                    .text_color(rgb(0xffffff))
+                                    .child(glyph("\u{e73e}", 14.))
+                                    .child(scope.label()),
+                            );
+                        } else {
+                            ranges =
+                                ranges.child(button(scope.label()).id(scope.label()).on_click(
+                                    cx.listener(move |p, _, _, cx| {
+                                        let hint = if scope == ReceiveScope::Everyone {
+                                            "附近设备可发现本机并请求发送文件。"
+                                        } else {
+                                            "将立即更改本机互传接收范围。"
+                                        };
+                                        p.selection.share_confirm = Some((
+                                            format!("切换接收范围为「{}」？{hint}", scope.label()),
+                                            Request::SetScope(current, scope),
+                                        ));
+                                        cx.notify();
+                                    }),
+                                ));
+                        }
+                    }
+                    list = list.child(
+                        fluent::card(self.dark)
+                            .p_4()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(fluent::identity(
+                                "\u{e716}",
+                                "接收范围".into(),
+                                "选择哪些设备可以向这台电脑发送文件".into(),
+                                self.dark,
+                            ))
+                            .child(ranges),
+                    );
+                }
+                if let Some(folder) = &t.download_folder {
+                    list = list.child(
+                        fluent::card(self.dark)
+                            .p_4()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().min_w(px(0.)).child(fluent::identity(
+                                "\u{e8b7}",
+                                "接收目录".into(),
+                                folder.clone(),
+                                self.dark,
+                            )))
+                            .child(
+                                button("更改").id("change-download-folder").on_click(
+                                    cx.listener(|p, _, w, cx| p.pick_receive_folder(w, cx)),
+                                ),
+                            )
+                            .child(button("打开").id("download-folder").on_click(cx.listener(
+                                |p, _, _, _| {
+                                    let _ =
+                                        p.cmd.try_send(Action::Tool(Request::OpenDownloadFolder));
+                                },
+                            ))),
+                    );
+                }
+            } else if let Some((item, accept)) = &self.selection.answer {
+                let action = if *accept { "接收" } else { "拒绝" };
+                list = list.child(note(format!(
+                    "确认{action}来自 {} 的 {} 个文件？",
+                    item.sender, item.count
+                )));
+                for name in &item.files {
+                    list = list.child(note(name.clone()).flex_none())
+                }
+                if item.count as usize > item.files.len() {
+                    list = list.child(note("未列出全部文件名"))
+                }
+                list =
+                    list.child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .flex_none()
+                            .child(button("返回").id("no").on_click(cx.listener(|p, _, _, cx| {
+                                p.selection.answer = None;
+                                cx.notify()
+                            })))
+                            .child(button(format!("确认{action}")).id("yes").on_click(
+                                cx.listener(|p, _, _, cx| {
+                                    if let Some((request, accept)) = p.selection.answer.take() {
+                                        let _ = p.cmd.try_send(Action::Tool(Request::Answer(
+                                            request, accept,
+                                        )));
+                                        cx.notify()
+                                    }
+                                }),
+                            )),
+                    );
+            } else {
+                footer = Some(self.send_bar(cx));
+                list = list.child(self.recipient_list(cx));
+                for (i, item) in t.incoming.iter().enumerate() {
+                    list = list.child(
+                        note(format!("{} 发来 {} 个文件", item.sender, item.count)).flex_none(),
+                    );
+                    let mut options = div().flex().gap_2().flex_none();
+                    for (accept, id, label) in [(true, "accept", "接收"), (false, "reject", "拒绝")]
+                    {
+                        let incoming = item.clone();
+                        options = options.child(button(label).id((id, i)).on_click(cx.listener(
+                            move |p, _, _, cx| {
+                                p.selection.answer = Some((incoming.clone(), accept));
+                                cx.notify();
+                            },
+                        )));
+                    }
+                    list = list.child(options);
+                }
+                list = list.child(self.payload_card(cx));
+                if !t.share_note.is_empty() {
+                    list = list.child(note(t.share_note.clone()).flex_none())
+                }
+                if let Some(received) = t
+                    .received
+                    .clone()
+                    .filter(|row| row.at.elapsed() < std::time::Duration::from_secs(600))
+                {
+                    list = list.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_none()
+                            .child(note(format!("最近收到：{}", received.name)).flex_1().truncate())
+                            .child(button("查看文件").id("open-received").on_click(cx.listener(
+                                move |p, _, _, cx| {
+                                    p.selection.share_confirm = Some((
+                                        format!(
+                                            "打开收到的文件“{}”？小米互传将调用系统关联的应用，请确认来源可信。",
+                                            received.name
+                                        ),
+                                        Request::OpenReceived(received.clone()),
+                                    ));
+                                    cx.notify();
+                                },
+                            ))),
+                    );
+                }
+                if !t.tasks.is_empty() {
+                    list = list.child(note(format!("传输任务  {}", t.tasks.len())).flex_none());
+                }
+                for (i, task) in t.tasks.iter().enumerate() {
+                    let mut row = div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .flex_none()
+                        .p_2()
+                        .rounded_md()
+                        .bg(layer(self.dark));
+                    let mut heading = div()
+                        .flex()
+                        .gap_2()
+                        .items_center()
+                        .child(div().flex_1().child(task.label.clone()));
+                    if task.can_cancel() {
+                        let task = task.clone();
+                        heading =
+                            heading.child(button("取消").id(("cancel-transfer", i)).on_click(
+                                cx.listener(move |p, _, _, cx| {
+                                    p.selection.share_confirm = Some((
+                                        format!("取消此传输？{}", task.label),
+                                        Request::Cancel(task.clone()),
+                                    ));
+                                    cx.notify();
+                                }),
+                            ));
+                    } else if task.removable() {
+                        let selected = task.clone();
+                        heading =
+                            heading.child(button("移除记录").id(("hide-transfer", i)).on_click(
+                                cx.listener(move |p, _, _, _| {
+                                    let _ = p.cmd.try_send(Action::Tool(Request::HideTask(
+                                        selected.clone(),
+                                    )));
+                                }),
+                            ));
+                    } else if task.cancelling {
+                        heading = heading.child(note("取消中…"));
+                    }
+                    row = row.child(heading);
+                    if let (Some((current, total)), Some(percent)) = (task.progress, task.percent())
+                    {
+                        let mib = 1024.0 * 1024.0;
+                        row = row
+                            .child(note(format!(
+                                "{percent}% · {:.2} / {:.2} MiB",
+                                current as f64 / mib,
+                                total as f64 / mib
+                            )))
+                            .child(
+                                div()
+                                    .h(px(4.))
+                                    .w_full()
+                                    .rounded_full()
+                                    .bg(rgb(0xe4ebf4))
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .rounded_full()
+                                            .w(gpui::relative(percent as f32 / 100.))
+                                            .bg(rgb(0x326bcb)),
+                                    ),
+                            );
+                    }
+                    list = list.child(row);
+                }
+            }
+        } else if let (Some(item), Some(target)) = (&self.selection.clip_paste, &self.paste_target)
+        {
+            list = list
+                .child(note(format!(
+                    "将「{}」粘贴至以下窗口当前输入位置？请确认光标和目标内容。",
+                    item.preview
+                )))
+                .child(div().child(target.title().to_owned()))
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(button("返回").id("paste-back").on_click(cx.listener(
+                            |p, _, _, cx| {
+                                p.selection.clip_paste = None;
+                                cx.notify();
+                            },
+                        )))
+                        .child(button("确认粘贴").id("paste-confirm").on_click(cx.listener(
+                            |p, _, _, cx| {
+                                let Some(item) = p.selection.clip_paste.take() else {
+                                    return;
+                                };
+                                if !p.view.tools.clips.contains(&item) {
+                                    p.view.tools.clip_note = "记录已变化，请重新选择".into();
+                                } else if let Some(target) =
+                                    p.paste_target.clone().filter(|t| t.activate())
+                                {
+                                    let _ = p.cmd.try_send(Action::Tool(Request::Paste(
+                                        item,
+                                        target,
+                                        Instant::now(),
+                                    )));
+                                    let _ = p.tx.try_send(Msg::Close);
+                                } else {
+                                    p.view.tools.clip_note =
+                                        "目标窗口已变化或无法激活，未粘贴".into();
+                                }
+                                cx.notify();
+                            },
+                        ))),
+                );
+        } else if let Some(item) = self.selection.clip_delete.clone() {
+            list = list
+                .child(note(format!(
+                    "确认从原设备剪贴板历史删除「{}」？",
+                    item.preview
+                )))
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .flex_none()
+                        .child(button("返回").id("clip-delete-no").on_click(cx.listener(
+                            |p, _, _, cx| {
+                                p.selection.clip_delete = None;
+                                cx.notify();
+                            },
+                        )))
+                        .child(
+                            button("确认删除")
+                                .id("clip-delete-yes")
+                                .on_click(cx.listener(move |p, _, _, cx| {
+                                    if let Some(clip) = p.selection.clip_delete.take() {
+                                        let _ =
+                                            p.cmd.try_send(Action::Tool(Request::DeleteClip(clip)));
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                );
+        } else {
+            if t.clips.is_empty() {
+                list = list.child(
+                    fluent::card(self.dark).p_4().child(fluent::identity(
+                        "\u{e77f}",
+                        if t.clip_open {
+                            "暂无可显示的记录"
+                        } else {
+                            "跨设备剪贴板"
+                        }
+                        .into(),
+                        t.clip_note.clone(),
+                        self.dark,
+                    )),
+                );
+            } else if !t.clip_note.is_empty() {
+                list = list.child(note(t.clip_note.clone()).flex_none());
+            }
+            if self.view.listening && !t.clip_open {
+                list = list.child(button("打开互联功能设置").id("clip-settings").on_click(
+                    cx.listener(|p, _, _, _| {
+                        let _ = p.tx.try_send(Msg::Features(Panel::toggle_group(
+                            &session::ToggleKind::Clipboard,
+                        )));
+                    }),
+                ));
+            }
+            if self.paste_target.is_none() && !t.clips.is_empty() {
+                list = list.child(note("未识别目标窗口，可先复制再手动粘贴。"));
+            }
+            for (i, item) in t.clips.iter().enumerate() {
+                let entry = item.clone();
+                let remove = item.clone();
+                let paste = item.clone();
+                list = list.child(
+                    fluent::card(self.dark)
+                        .flex()
+                        .flex_col()
+                        .p_3()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .when(item.image.is_some(), |row| {
+                                    row.child(
+                                        gpui::img(item.image.as_ref().unwrap().clone())
+                                            .size(px(40.)),
+                                    )
+                                })
+                                .when(item.image.is_none() && !item.icons.is_empty(), |row| {
+                                    row.child(note(item.icons.join("")).max_w(px(56.)).truncate())
+                                })
+                                .child(
+                                    div()
+                                        .id(("clip", i))
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(gpui::rgba(0x7799bb44)))
+                                        .gap_1()
+                                        .child(div().truncate().child(item.preview.clone()))
+                                        .child(note("点击内容复制到本机"))
+                                        .on_click(cx.listener(move |p, _, _, cx| {
+                                            if p.view.tools.clips.contains(&entry) {
+                                                let _ = p.cmd.try_send(Action::Tool(
+                                                    Request::Copy(entry.clone()),
+                                                ));
+                                                p.view.tools.clip_note = "已请求复制…".into();
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .border_t_1()
+                                .border_color(gpui::rgba(0x88888826))
+                                .pt_2()
+                                .child(note(item.source.clone()).flex_1().min_w(px(0.)).truncate())
+                                .when(self.paste_target.is_some(), |row| {
+                                    row.child(button("粘贴").id(("clip-paste", i)).on_click(
+                                        cx.listener(move |p, _, _, cx| {
+                                            p.selection.clip_paste = Some(paste.clone());
+                                            cx.notify();
+                                        }),
+                                    ))
+                                })
+                                .child(button("删除").id(("clip-delete", i)).on_click(
+                                    cx.listener(move |p, _, _, cx| {
+                                        p.selection.clip_delete = Some(remove.clone());
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                );
+            }
+        }
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .gap_2()
+            .child(header)
+            .child(list)
+            .children(footer)
+    }
+}
+
+impl Panel {
+    fn controls(&self, cx: &mut Context<Self>) -> gpui::Div {
+        use session::{Control, Operation, UtilityOperation};
+        let state = &self.view.controls;
+        let mut body = div()
+            .id("controls")
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .overflow_y_scroll();
+        if let Some((question, _)) = &self.selection.confirm {
+            return div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(question.clone())
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(button("取消").id("cancel-control").on_click(cx.listener(
+                            |p, _, _, cx| {
+                                p.selection.confirm = None;
+                                cx.notify()
+                            },
+                        )))
+                        .child(button("确认").id("run-control").on_click(cx.listener(
+                            |p, _, _, cx| {
+                                if let Some((_, cmd)) = p.selection.confirm.take() {
+                                    let _ = p.cmd.try_send(Action::Control(cmd));
+                                    cx.notify()
+                                }
+                            },
+                        ))),
+                );
+        }
+        body =
+            body.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_between()
+                    .child(note("桌面、投屏与键鼠共享"))
+                    .child(button("刷新").id("control-refresh").on_click(cx.listener(
+                        |p, _, _, _| {
+                            let _ = p.cmd.try_send(Action::Control(Control::Read));
+                        },
+                    ))),
+            );
+        if !matches!(state.note.as_str(), "" | "已订阅状态事件") {
+            body = body.child(note(state.note.clone()).flex_none());
+        }
+        for (i, device) in state.links.iter().enumerate() {
+            let mut card = fluent::card(self.dark)
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_3()
+                .child(fluent::identity(
+                    "\u{e7f4}",
+                    device.name.clone(),
+                    device.note.clone(),
+                    self.dark,
+                ));
+            if self.view.listening {
+                let mut row = div().flex().flex_none().gap_1().flex_wrap();
+                if device.requested().is_some() {
+                    let link = device.clone();
+                    row = row.child(button("忽略").id(("pad-ignore", i)).on_click(cx.listener(
+                        move |p, _, _, _| {
+                            let _ = p
+                                .cmd
+                                .try_send(Action::Control(Control::Ignore(link.clone())));
+                        },
+                    )));
+                }
+                for op in device
+                    .options()
+                    .into_iter()
+                    .filter(|op| device.requested().is_none_or(|wanted| wanted == *op))
+                {
+                    let link = device.clone();
+                    row = row.child(button(op.label()).id((op.label(), i)).on_click(cx.listener(
+                        move |p, _, _, cx| {
+                            let hint = match op {
+                                Operation::Mirror | Operation::Extend => "平板将显示电脑画面。",
+                                Operation::Mouse => "键盘和鼠标将可操控平板。",
+                                Operation::Desktop => "手机画面将显示在本机。",
+                                _ => "当前协同会话将结束。",
+                            };
+                            p.selection.confirm = Some((
+                                format!("向「{}」请求{}？{}", link.name, op.label(), hint),
+                                Control::Run(link.clone(), op),
+                            ));
+                            cx.notify();
+                        },
+                    )));
+                }
+                card = card.child(row);
+            }
+            body = body.child(card);
+        }
+        if !state.utilities.is_empty() {
+            body = body.child(note("响铃与手机网络").flex_none().pt_2());
+        }
+        for (i, device) in state.utilities.iter().enumerate() {
+            let mut card = fluent::card(self.dark)
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_3()
+                .child(fluent::identity(
+                    "\u{e8ea}",
+                    device.name.clone(),
+                    device.detail(),
+                    self.dark,
+                ));
+            if self.view.listening {
+                let mut row = div().flex().flex_none().gap_1().flex_wrap();
+                for op in device.options() {
+                    let device = device.clone();
+                    row = row.child(button(op.label()).id((op.label(), i)).on_click(cx.listener(
+                        move |p, _, _, cx| {
+                            let hint = match op {
+                                UtilityOperation::Ring => "手机将发出查找铃声。",
+                                UtilityOperation::StopRing => "将停止手机查找铃声。",
+                                UtilityOperation::Hotspot => {
+                                    "将开启并连接手机热点，可能使用移动数据。"
+                                }
+                                UtilityOperation::StopHotspot => "将断开手机网络并请求关闭热点。",
+                            };
+                            p.selection.confirm = Some((
+                                format!("对「{}」执行{}？{hint}", device.name, op.label()),
+                                Control::Utility(device.clone(), op),
+                            ));
+                            cx.notify();
+                        },
+                    )));
+                }
+                card = card.child(row);
+            }
+            body = body.child(card);
+        }
+        if state.links.is_empty() && state.utilities.is_empty() {
+            body = body.child(fluent::card(self.dark).p_4().child(fluent::identity(
+                "\u{e772}",
+                "暂无可协同的设备".into(),
+                "请检查设备连接后刷新".into(),
+                self.dark,
+            )));
+        }
+        div().flex().flex_col().flex_1().min_h(px(0.)).child(body)
+    }
+}

@@ -1,0 +1,26 @@
+#pragma code_page(65001)
+1 ICON "@ICON@"
+
+1 VERSIONINFO
+FILEVERSION @COMPONENTS@
+PRODUCTVERSION @COMPONENTS@
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "MiConnect\0"
+      VALUE "FileVersion", "@VERSION@\0"
+      VALUE "InternalName", "MiConnect\0"
+      VALUE "OriginalFilename", "MiConnect.exe\0"
+      VALUE "ProductName", "MiConnect\0"
+      VALUE "ProductVersion", "@VERSION@\0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END
