@@ -20,6 +20,9 @@ pub(super) fn handle(args: &[String]) -> bool {
     }
     if flag == Some("--runtime-apply") {
         if let Err(e) = deploy::apply(args) {
+            if deploy::cancelled(&e) {
+                std::process::exit(1223);
+            }
             managed::show_error(&format!("{e:#}"));
             std::process::exit(1);
         }
@@ -47,6 +50,9 @@ pub(super) fn handle(args: &[String]) -> bool {
     }
     if flag == Some("--uninstall") {
         if let Err(e) = uninstall::run() {
+            if deploy::cancelled(&e) {
+                return true;
+            }
             managed::show_error(&format!("卸载未完成，已保留主程序。\n{e:#}"));
             std::process::exit(1);
         }
@@ -62,6 +68,8 @@ pub(super) fn handle(args: &[String]) -> bool {
     if args.len() == 1 && state.ready {
         return false;
     }
+    let launch = std::rc::Rc::new(std::cell::Cell::new(false));
+    let requested = launch.clone();
     gpui_platform::application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
@@ -80,6 +88,7 @@ pub(super) fn handle(args: &[String]) -> bool {
             let opening = cx.open_window(options, move |w, cx| {
                 w.set_window_title("MiConnect · 部署与维护");
                 let app = cx.new(|_| Setup {
+                    launch: requested,
                     state,
                     package: std::env::current_exe()
                         .ok()
@@ -107,10 +116,18 @@ pub(super) fn handle(args: &[String]) -> bool {
             })
             .detach();
         });
+    if launch.get() {
+        if let Err(e) =
+            std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn())
+        {
+            managed::show_error(&format!("无法启动 MiConnect：{e}"));
+        }
+    }
     true
 }
 
 struct Setup {
+    launch: std::rc::Rc<std::cell::Cell<bool>>,
     state: deploy::State,
     package: Option<PathBuf>,
     notes: Vec<String>,
@@ -134,8 +151,34 @@ fn control(label: &'static str) -> gpui::Div {
         .child(label)
 }
 
+fn needs_download(task: Task, has_source: bool) -> bool {
+    !has_source && matches!(task, Task::Install | Task::Repair)
+}
+
+#[test]
+fn download_only_for_missing_deployment_source() {
+    for task in [Task::Install, Task::Repair] {
+        assert!(needs_download(task, false));
+        assert!(!needs_download(task, true));
+    }
+    for task in [
+        Task::Uninstall,
+        Task::FullUninstall,
+        Task::Verify,
+        Task::Status,
+    ] {
+        assert!(!needs_download(task, false));
+    }
+}
+
 impl Setup {
-    fn run(&mut self, task: Task, w: &mut Window, cx: &mut Context<Self>) {
+    fn run(
+        &mut self,
+        task: Task,
+        after_download: Option<Task>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy.is_some() {
             return;
         }
@@ -147,7 +190,14 @@ impl Setup {
         let account = matches!(self.state.account, Account::Missing | Account::Managed);
         let (tx, rx) = async_channel::bounded(1);
         thread::spawn(move || {
-            let result = deploy::run(task, package.as_deref(), account);
+            let result = if task == Task::FullUninstall {
+                uninstall::run().map(|removed| (!removed).then(|| "已取消卸载。".to_string()))
+            } else {
+                deploy::run(task, package.as_deref(), account).map(Some)
+            };
+            if result.is_ok() && matches!(task, Task::Install | Task::Repair) {
+                uninstall::register();
+            }
             let _ = tx.send_blocking(result);
         });
         cx.spawn_in(w, async move |this, cx| {
@@ -157,21 +207,28 @@ impl Setup {
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("维护进程意外退出")));
             let _ = this.update_in(cx, |s, w, cx| {
                 s.busy = None;
-                s.failed = result.is_err();
-                if !s.failed && matches!(task, Task::Install | Task::Repair) {
-                    uninstall::register();
-                }
-                if task == Task::Download && !s.failed {
-                    s.package = None;
-                }
+                s.failed = result.as_ref().is_err_and(|e| !deploy::cancelled(e));
                 s.message = match result {
-                    Ok(_) if task == Task::Verify => {
+                    Ok(None) => {
+                        cx.quit();
+                        return;
+                    }
+                    Ok(Some(text)) if task == Task::Download => {
+                        s.package = None;
+                        if let Some(next) = after_download {
+                            s.run(next, None, w, cx);
+                            return;
+                        }
+                        text
+                    }
+                    Ok(Some(_)) if task == Task::Verify => {
                         "安装包校验通过。已检查版本、组件清单与签名，未注册服务。".into()
                     }
-                    Ok(text) if task == Task::Status => text
+                    Ok(Some(text)) if task == Task::Status => text
                         .replace("Stopped Manual", "已停止 · 手动")
                         .replace("Running Manual", "运行中 · 手动"),
-                    Ok(text) => text,
+                    Ok(Some(text)) => text,
+                    Err(e) if deploy::cancelled(&e) => "已取消，未执行维护操作。".into(),
                     Err(e) => format!("{e:#}"),
                 };
                 s.state = deploy::inspect();
@@ -184,14 +241,31 @@ impl Setup {
     }
 
     fn action(&self, task: Task, primary: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        control(task.label())
+        let download = needs_download(
+            task,
+            self.package.is_some() || deploy::cached_package().is_some(),
+        );
+        let label = match task {
+            Task::Install if download => "下载并安装 · 770 MiB",
+            Task::Repair if download => "下载并修复 · 770 MiB",
+            Task::Uninstall => "仅卸载运行时…",
+            Task::FullUninstall => "卸载 MiConnect…",
+            _ => task.label(),
+        };
+        control(label)
             .id(task.label())
             .when(primary, |d| {
                 d.bg(rgb(0x0067c0))
                     .text_color(rgb(0xffffff))
                     .hover(|s| s.bg(rgb(0x075aa5)))
             })
-            .on_click(cx.listener(move |s, _, w, cx| s.run(task, w, cx)))
+            .on_click(cx.listener(move |s, _, w, cx| {
+                if download {
+                    s.run(Task::Download, Some(task), w, cx);
+                } else {
+                    s.run(task, None, w, cx);
+                }
+            }))
     }
 }
 
@@ -291,6 +365,9 @@ impl Render for Setup {
                 Task::Verify => {
                     "正在隔离解包、校验签名并生成文件清单。可能需要几分钟，请勿关闭窗口。"
                 }
+                Task::FullUninstall => {
+                    "正在卸载 MiConnect。请确认管理员提示，清理完成后程序将自动退出。"
+                }
                 Task::Install | Task::Repair | Task::Uninstall => {
                     "请核对管理员授权及操作确认窗口，完成前请勿关闭程序。"
                 }
@@ -298,13 +375,22 @@ impl Render for Setup {
                 _ => "正在检查服务与安装记录，请稍候。",
             }));
         }
+        if !self.message.is_empty() {
+            root = root.child(
+                card()
+                    .when(self.failed, |c| c.border_color(rgb(0xd76553)))
+                    .child(div().text_size(px(13.)).child(self.message.clone())),
+            );
+        }
+        let cached = deploy::cached_package();
+        let has_source = self.package.is_some() || cached.is_some();
         let label = self
             .package
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| {
-                if deploy::cached_package().is_some() {
-                    "已找到本机下载缓存".into()
+                if let Some(path) = &cached {
+                    format!("已缓存：{}", path.display())
                 } else {
                     "尚未选择安装包，可从小米下载或选择本地 EXE".into()
                 }
@@ -329,9 +415,11 @@ impl Render for Setup {
                                 cx.notify();
                             })),
                     )
+                    .when(has_source, |r| {
+                        r.child(self.action(Task::Verify, false, cx))
+                    })
                     .child(self.action(Task::Download, false, cx))
-                    .child(self.action(Task::Verify, false, cx))
-                    .when(self.package.is_some(), |r| {
+                    .when(self.package.is_some() && cached.is_some(), |r| {
                         r.child(control("改用缓存").id("cache").on_click(cx.listener(
                             |s, _, _, cx| {
                                 s.package = None;
@@ -350,47 +438,54 @@ impl Render for Setup {
                 Account::External => "检测到独立小米账号服务，保留原安装，不迁移账号。",
                 Account::Conflict => "账号服务已禁用、路径异常或归属冲突，请先修复原服务。",
             });
-        root = root.child(source);
-        let mut commands = row().child(self.action(Task::Status, false, cx));
-        for task in [Task::Install, Task::Repair, Task::Uninstall] {
-            if task.allowed(self.state.mode)
-                && (task == Task::Uninstall || self.state.account != Account::Conflict)
-            {
-                commands = commands.child(self.action(task, task != Task::Uninstall, cx));
-            }
+        if matches!(self.state.mode, Mode::Fresh | Mode::Owned) {
+            root = root.child(source);
         }
-        root = root.child(commands).child(
-            row().child(
-                control("卸载 MiConnect…")
-                    .id("remove-app")
+        let mut commands = row();
+        if self.state.ready {
+            commands = commands.child(
+                control("启动 MiConnect")
+                    .id("launch")
+                    .bg(rgb(0x0067c0))
+                    .text_color(rgb(0xffffff))
                     .on_click(cx.listener(|s, _, _, cx| {
-                        if s.busy.is_none() {
-                            match uninstall::run() {
-                                Ok(true) => cx.quit(),
-                                Ok(false) => (),
-                                Err(e) => {
-                                    s.failed = true;
-                                    s.message = format!("卸载未完成：{e:#}");
-                                    s.state = deploy::inspect();
-                                    cx.notify();
-                                }
-                            }
+                        if s.busy.is_some() {
+                            return;
                         }
+                        s.launch.set(true);
+                        cx.quit();
                     })),
-            ),
-        );
-        if !self.message.is_empty() {
-            root = root.child(
-                card()
-                    .when(self.failed, |c| c.border_color(rgb(0xd76553)))
-                    .child(div().text_size(px(13.)).child(self.message.clone())),
             );
         }
+        for task in [Task::Install, Task::Repair] {
+            if task.allowed(self.state.mode) && self.state.account != Account::Conflict {
+                commands = commands.child(self.action(task, !self.state.ready, cx));
+            }
+        }
+        root = root.child(commands.child(self.action(Task::Status, false, cx)));
         if !self.notes.is_empty() {
             root = root.child(
                 card()
                     .child(heading("可选依赖 · 不影响基础安装"))
                     .children(self.notes.clone()),
+            );
+        }
+        if self.state.mode != Mode::Conflict {
+            root = root.child(
+                card()
+                    .child(heading("卸载"))
+                    .child(if self.state.mode == Mode::Owned {
+                        "仅卸载运行时会保留主程序。完整卸载还会删除当前程序及其系统入口。"
+                    } else {
+                        "只删除当前程序及其系统入口，不改动其他软件的服务。"
+                    })
+                    .child(
+                        row()
+                            .when(self.state.mode == Mode::Owned, |r| {
+                                r.child(self.action(Task::Uninstall, false, cx))
+                            })
+                            .child(self.action(Task::FullUninstall, false, cx)),
+                    ),
             );
         }
         root

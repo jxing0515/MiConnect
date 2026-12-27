@@ -445,6 +445,13 @@ fn check_package(path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn cancelled(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .and_then(io::Error::raw_os_error)
+        == Some(1223)
+}
+
 pub fn run(task: Task, package: Option<&Path>, account: bool) -> Result<String> {
     let pid = std::process::id();
     let mut resolved = None;
@@ -479,7 +486,10 @@ pub fn run(task: Task, package: Option<&Path>, account: bool) -> Result<String> 
             && unsafe { GetExitCodeProcess(handle, &mut code) } != 0,
         "无法确认维护结果，请重新检查"
     );
-    ensure!(code == 0, "维护未完成，详情见管理员窗口");
+    if code == 1223 {
+        return Err(io::Error::from_raw_os_error(1223)).context("已取消维护");
+    }
+    ensure!(code == 0, "维护未完成。请按管理员窗口中的提示处理后重试。");
     let state = inspect();
     ensure!(
         if matches!(task, Task::Uninstall | Task::FullUninstall) {
@@ -492,7 +502,7 @@ pub fn run(task: Task, package: Option<&Path>, account: bool) -> Result<String> 
     Ok(if matches!(task, Task::Uninstall | Task::FullUninstall) {
         "已移除自管运行时。用户文件、下载缓存和历史备份已保留。"
     } else {
-        "运行时已部署。关闭此窗口后，双击程序即可启动。"
+        "部署完成，服务和文件已复查。点击“启动 MiConnect”即可使用。"
     }
     .into())
 }
@@ -568,23 +578,28 @@ pub fn apply(args: &[String]) -> Result<()> {
         .set_description(format!("{detail}\n目录：{}{source}\n是否继续？", ROOTS[0]))
         .set_buttons(rfd::MessageButtons::YesNo)
         .show();
-    ensure!(confirmed == rfd::MessageDialogResult::Yes, "已取消维护");
+    if confirmed != rfd::MessageDialogResult::Yes {
+        return Err(io::Error::from_raw_os_error(1223)).context("已取消维护");
+    }
     ensure!(!event_signaled(_owner.0), "维护窗口已退出");
     if task == Task::FullUninstall {
         execute(Task::Uninstall, None, false, pid)?;
         return Ok(());
     }
-    let message = execute(task, path.as_deref(), account, pid)?;
-    rfd::MessageDialog::new()
-        .set_title(task.label())
-        .set_description(message)
-        .show();
+    execute(task, path.as_deref(), account, pid)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cancellation_does_not_hide_failures() {
+        assert!(cancelled(
+            &anyhow::Error::from(io::Error::from_raw_os_error(1223)).context("UAC")
+        ));
+        assert!(!cancelled(&io::Error::from_raw_os_error(5).into()));
+    }
     #[test]
     fn optional_dependencies_report_only_missing_features() {
         let dir = tempfile::tempdir().unwrap();

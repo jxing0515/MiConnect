@@ -380,13 +380,21 @@ pub(super) async fn quick_features(owner: u32, tx: &watch::Sender<Cache>) {
     });
 }
 
+pub(super) async fn read_system(owner: Option<u32>, tx: &watch::Sender<Cache>) -> Result<()> {
+    let (region, _, send_to, startup, _) = tokio::join!(
+        tokio::task::spawn_blocking(super::super::region::summary),
+        read_explorer(tx),
+        read_send_to(tx),
+        read_startup(tx),
+        read_radio(owner, tx)
+    );
+    let region = region?;
+    tx.send_modify(|c| c.more.settings.region = region);
+    send_to?;
+    startup
+}
+
 pub(super) async fn read(owner: Option<u32>, tx: &watch::Sender<Cache>) -> Result<()> {
-    let region = tokio::task::spawn_blocking(super::super::region::summary).await?;
-    tx.send_modify(|c| {
-        c.more.settings.region = region;
-        c.more.settings.conflict = None;
-    });
-    read_explorer(tx).await;
     let revision = tx.borrow().more.settings.write_revision;
     let catalog = rpc(owner, "smartshare.featureSettings.getAll", json!({})).await?;
     let mut toggles: Vec<_> = catalog["features"]
@@ -442,10 +450,6 @@ pub(super) async fn read(owner: Option<u32>, tx: &watch::Sender<Cache>) -> Resul
         previous.choices = choices;
         previous.loaded = true;
     });
-    read_radio(owner, tx).await;
-    let _ = read_send_to(tx).await;
-    let _ = read_startup(tx).await;
-    shortcuts::read(owner, tx, None).await;
     Ok(())
 }
 fn parse_radio(value: Result<Value>) -> Option<bool> {

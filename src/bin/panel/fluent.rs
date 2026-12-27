@@ -120,7 +120,7 @@ impl Panel {
         let _ = self.cmd.try_send(match page {
             Receive => Action::Tool(Request::Receiver(true)),
             Devices => Action::Refresh,
-            _ => Action::More(MoreRequest::Read(section)),
+            _ => Action::More(self.page_request(section)),
         });
         cx.notify();
     }

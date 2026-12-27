@@ -42,6 +42,8 @@ impl Section {
 #[derive(Clone)]
 pub enum MoreRequest {
     Read(Section),
+    ReadSystem,
+    ReadShortcuts,
     Toggle(Toggle, bool),
     Choice(Choice, u8),
     SelectCamera(CameraSource, bool),
@@ -386,6 +388,12 @@ async fn handle(owner: Option<u32>, tx: &watch::Sender<Cache>, request: MoreRequ
         }
         MoreRequest::Earphone(device, action) => earphone::action(owner, tx, device, action).await,
         MoreRequest::Account(action) => account::action(owner, tx, action).await,
+        MoreRequest::ReadSystem => settings::read_system(owner, tx).await,
+        MoreRequest::ReadShortcuts => {
+            tx.send_modify(|c| c.more.settings.conflict = None);
+            shortcuts::read(owner, tx, None).await;
+            Ok(())
+        }
         MoreRequest::ReadRadio => {
             settings::read_radio(owner, tx).await;
             Ok(())

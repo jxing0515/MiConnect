@@ -1137,7 +1137,7 @@ fn shell_execute_elevated(exe: &Path, parameters: &str) -> Result<OwnedHandle> {
     if ok == 0 {
         let error = io::Error::last_os_error();
         if error.raw_os_error() == Some(1223) {
-            bail!("已取消管理员授权，未启动小米互联服务。");
+            return Err(error).context("已取消管理员授权");
         }
         bail!("无法启动服务管理进程：{error}");
     }

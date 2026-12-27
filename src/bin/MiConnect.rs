@@ -529,7 +529,7 @@ fn main() {
                             break;
                         }
                         Msg::Quit | Msg::Setup | Msg::Uninstall if !quitting => {
-                            if matches!(msg, Msg::Uninstall) {
+                            if matches!(msg, Msg::Setup | Msg::Uninstall) {
                                 if view.tools.tasks.iter().any(|t| t.active || t.cancelling)
                                     || !view.tools.incoming.is_empty()
                                     || !view.more.television.idle()
@@ -538,13 +538,15 @@ fn main() {
                                     })
                                 {
                                     managed::show_error(
-                                        "请先结束传输、投屏和跨设备连接，再卸载 MiConnect。",
+                                        "请先结束传输、投屏和跨设备连接，再维护或卸载 MiConnect。",
                                     );
                                     continue;
                                 }
-                                setup_requested.set(Some("--uninstall"));
-                            } else if matches!(msg, Msg::Setup) {
-                                setup_requested.set(Some("--setup"));
+                                setup_requested.set(Some(if matches!(msg, Msg::Setup) {
+                                    "--setup"
+                                } else {
+                                    "--uninstall"
+                                }));
                             }
                             quitting = true;
                             if let Some(w) = settings.take() {

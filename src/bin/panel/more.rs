@@ -2,6 +2,14 @@ use super::*;
 use session::{AccountAction, CastMode, MoreRequest, Section};
 
 impl Panel {
+    pub(super) fn page_request(&self, section: Section) -> MoreRequest {
+        match (section, self.settings) {
+            (Section::Settings, Some(SettingsPage::System)) => MoreRequest::ReadSystem,
+            (Section::Settings, Some(SettingsPage::Shortcuts)) => MoreRequest::ReadShortcuts,
+            _ => MoreRequest::Read(section),
+        }
+    }
+
     pub(crate) fn select_more(&mut self, section: Section, cx: &mut Context<Self>) {
         if self.selection.more_section == Section::Television && section != Section::Television {
             let _ = self
@@ -184,7 +192,7 @@ impl Panel {
                         }))
                         .child(button("刷新").id("more-refresh").on_click(cx.listener(
                             move |p, _, _, _| {
-                                let _ = p.cmd.try_send(Action::More(MoreRequest::Read(section)));
+                                let _ = p.cmd.try_send(Action::More(p.page_request(section)));
                             },
                         ))),
                 );
@@ -573,7 +581,10 @@ impl Panel {
                             ));
                         }
                     }
-                    if !state.settings.loaded && state.note.is_empty() {
+                    if page == Some(SettingsPage::Features)
+                        && !state.settings.loaded
+                        && state.note.is_empty()
+                    {
                         body = body.child(note("正在查询原厂功能目录"));
                     }
                     if page == Some(SettingsPage::Features) {
@@ -681,11 +692,6 @@ impl Panel {
                                 .bg(layer(self.dark))
                                 .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
                         };
-                        body = body.child(block("卸载 MiConnect")
-                            .child(note("先退出互联，再确认移除本程序、自管运行时和当前用户的系统集成。保留账号和个人文件。"))
-                            .child(button("退出并卸载…").id("uninstall-app").on_click(cx.listener(|p, _, _, _| {
-                                let _ = p.tx.try_send(Msg::Uninstall);
-                            }))));
                         let mut group = block("无线连接与地区");
                         group = group.child(note(state.settings.region.clone()).flex_none());
                         let radio_label = |value: Option<bool>| match value {
@@ -852,6 +858,14 @@ impl Panel {
                             cx,
                         ));
                         body = body.child(group.child(system_row));
+                        body = body.child(block("维护与卸载")
+                            .child(note("修复或仅移除运行时，请选择维护。完整卸载还会删除当前程序及其系统入口，保留个人文件。"))
+                            .child(button("退出并维护…").id("maintain-app").on_click(cx.listener(|p, _, _, _| {
+                                let _ = p.tx.try_send(Msg::Setup);
+                            })))
+                            .child(button("退出并卸载…").id("uninstall-app").on_click(cx.listener(|p, _, _, _| {
+                                let _ = p.tx.try_send(Msg::Uninstall);
+                            }))));
                     }
                     if page == Some(SettingsPage::Shortcuts) {
                         body = body.child(
