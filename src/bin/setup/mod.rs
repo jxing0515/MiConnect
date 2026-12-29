@@ -105,13 +105,20 @@ pub(super) fn handle(args: &[String]) -> bool {
                     notes,
                     rejected: false,
                     download_ticket: None,
+                    close_after_download: false,
                     busy: None,
                     message: String::new(),
                     failed: false,
                 });
                 let weak = app.downgrade();
                 w.on_window_should_close(cx, move |_, cx| {
-                    weak.upgrade().is_none_or(|app| app.read(cx).busy.is_none())
+                    weak.upgrade().is_none_or(|app| {
+                        app.update(cx, |s, cx| {
+                            let close = s.request_close();
+                            cx.notify();
+                            close
+                        })
+                    })
                 });
                 app
             });
@@ -140,6 +147,7 @@ struct Setup {
     notes: Vec<String>,
     busy: Option<Task>,
     download_ticket: Option<tempfile::NamedTempFile>,
+    close_after_download: bool,
     failed: bool,
     message: String,
 }
@@ -226,7 +234,97 @@ fn download_only_for_missing_deployment_source() {
     }
 }
 
+#[test]
+fn closing_during_download_revokes_ticket_but_waits_for_cleanup() -> Result<()> {
+    let ticket = tempfile::NamedTempFile::new()?;
+    let path = ticket.path().to_owned();
+    let mut setup = Setup {
+        launch: Default::default(),
+        state: deploy::State {
+            mode: Mode::Fresh,
+            account: Account::Missing,
+            store_blocked: false,
+            registered: 0,
+            ready: false,
+            root: None,
+        },
+        package: None,
+        cached: None,
+        rejected: false,
+        notes: vec![],
+        busy: None,
+        download_ticket: None,
+        close_after_download: false,
+        failed: false,
+        message: String::new(),
+    };
+    assert!(setup.request_close());
+    for task in [
+        Task::Install,
+        Task::Repair,
+        Task::Uninstall,
+        Task::FullUninstall,
+    ] {
+        setup.busy = Some(task);
+        assert!(!setup.request_close());
+        assert!(!setup.close_after_download);
+    }
+    setup.busy = Some(Task::Download);
+    setup.download_ticket = Some(ticket);
+    assert!(!setup.request_close());
+    assert!(!path.exists() && setup.download_ticket.is_none());
+    assert!(!setup.request_close());
+    assert!(setup.close_after_download);
+    assert!(setup.finish_cancelled_download(Err(std::io::Error::from_raw_os_error(1223).into())));
+    assert!(!setup.close_after_download);
+    setup.cancel_download();
+    assert!(!setup.finish_cancelled_download(Ok(Some("已下载".into()))));
+    assert!(setup.message.contains("未找到缓存"));
+    setup.request_close();
+    assert!(!setup.finish_cancelled_download(Err(anyhow::anyhow!("模拟校验失败"))));
+    assert!(setup.failed && setup.message.contains("模拟校验失败"));
+    assert!(!setup.close_after_download);
+    Ok(())
+}
+
 impl Setup {
+    fn request_close(&mut self) -> bool {
+        if self.busy == Some(Task::Download) {
+            self.close_after_download = true;
+            self.cancel_download();
+        }
+        self.busy.is_none()
+    }
+
+    fn cancel_download(&mut self) {
+        self.download_ticket = None;
+        self.message = if self.close_after_download {
+            "正在取消下载，清理完成后将自动关闭。不会继续安装或修复。"
+        } else {
+            "正在取消，等待当前网络请求或校验结束。不会继续安装或修复。"
+        }
+        .into();
+    }
+
+    fn finish_cancelled_download(&mut self, result: Result<Option<String>>) -> bool {
+        let close = std::mem::take(&mut self.close_after_download);
+        self.message = match result {
+            Ok(_) if self.cached.is_some() => {
+                if self.package.is_none() {
+                    self.rejected = false;
+                }
+                "已取消后续操作。下载已完成，安装包已缓存。".into()
+            }
+            Ok(_) => "已取消后续操作。下载结束后未找到缓存，请重新检查。".into(),
+            Err(e) if deploy::cancelled(&e) => "已取消下载，未继续安装或修复。".into(),
+            Err(e) => {
+                self.failed = true;
+                format!("未继续安装或修复。下载期间发生错误：{e:#}")
+            }
+        };
+        close && !self.failed
+    }
+
     fn run(
         &mut self,
         task: Task,
@@ -302,19 +400,11 @@ impl Setup {
                     (s.state, s.notes, s.cached) = snapshot;
                 }
                 if task == Task::Download && s.download_ticket.take().is_none() {
-                    s.message = match result {
-                        Ok(_) if s.cached.is_some() => {
-                            if s.package.is_none() { s.rejected = false; }
-                            "已取消后续操作。下载已完成，安装包已缓存。".into()
-                        }
-                        Ok(_) => "已取消后续操作。下载结束后未找到缓存，请重新检查。".into(),
-                        Err(e) if deploy::cancelled(&e) => "已取消下载，未继续安装或修复。".into(),
-                        Err(e) => {
-                            s.failed = true;
-                            format!("未继续安装或修复。下载期间发生错误：{e:#}")
-                        }
-                    };
-                    cx.notify();
+                    if s.finish_cancelled_download(result) {
+                        cx.quit();
+                    } else {
+                        cx.notify();
+                    }
                     return;
                 }
                 s.failed = result.as_ref().is_err_and(|e| !deploy::cancelled(e));
@@ -494,13 +584,25 @@ impl Render for Setup {
             );
         if let Some(task) = self.busy {
             if task == Task::Download {
-                return root.child(card().child(heading(task.label()))
-                    .child(if self.message.is_empty() { "正在连接小米服务器，安装包约 770 MiB。".to_string() } else { self.message.clone() })
-                    .when(self.download_ticket.is_some(), |d| d.child(row().child(control("取消下载").id("cancel-download").on_click(cx.listener(|s,_,_,cx| {
-                        s.download_ticket = None;
-                        s.message = "正在取消，等待当前网络请求或校验结束。不会继续安装或修复。".into();
-                        cx.notify();
-                    }))))));
+                return root.child(
+                    card()
+                        .child(heading(task.label()))
+                        .child(if self.message.is_empty() {
+                            "正在连接小米服务器，安装包约 770 MiB。".to_string()
+                        } else {
+                            self.message.clone()
+                        })
+                        .when(self.download_ticket.is_some(), |d| {
+                            d.child(
+                                row().child(control("取消下载").id("cancel-download").on_click(
+                                    cx.listener(|s, _, _, cx| {
+                                        s.cancel_download();
+                                        cx.notify();
+                                    }),
+                                )),
+                            )
+                        }),
+                );
             }
             let message = if self.message.is_empty() {
                 "正在检查服务与安装记录，请稍候。".to_owned()
