@@ -252,17 +252,54 @@ fn mock_setup() -> Setup {
 }
 
 #[test]
+fn launch_rechecks_runtime_before_handoff() {
+    let mut setup = mock_setup();
+    setup.state.ready = true;
+    setup.state.mode = Mode::Owned;
+    assert!(setup.begin_launch());
+    assert!(setup.request_close());
+    assert!(!setup.finish_launch_check(
+        Some(deploy::State {
+            ready: true,
+            mode: Mode::Owned,
+            ..mock_setup().state
+        }),
+        || panic!("closed window")
+    ));
+    assert!(setup.begin_launch());
+    let mut changed = mock_setup().state;
+    changed.ready = true;
+    changed.mode = Mode::External;
+    assert!(!setup.finish_launch_check(Some(changed), || panic!("stale launch")));
+    assert_eq!(setup.state.mode, Mode::External);
+    assert!(setup.failed && !setup.launching);
+    assert!(setup.begin_launch());
+    assert!(!setup.finish_launch_check(None, || panic!("missing state")));
+    assert!(!setup.launching);
+    assert!(setup.begin_launch());
+    assert!(!setup.finish_launch_check(Some(mock_setup().state), || panic!("not ready")));
+    assert!(!setup.state.ready);
+}
+
+#[test]
 fn launch_failure_keeps_setup_open_for_retry() {
     let mut setup = mock_setup();
-    assert!(!setup.try_launch(|| panic!()));
+    assert!(!setup.begin_launch());
     setup.state.ready = true;
     setup.busy = Some(Task::Repair);
-    assert!(!setup.try_launch(|| panic!()));
+    assert!(!setup.begin_launch());
     setup.busy = None;
-    assert!(!setup.try_launch(|| anyhow::bail!("模拟启动失败")));
+    let ready = || deploy::State {
+        ready: true,
+        ..mock_setup().state
+    };
+    assert!(setup.begin_launch());
+    assert!(!setup.begin_launch());
+    assert!(!setup.finish_launch_check(Some(ready()), || anyhow::bail!("模拟启动失败")));
     assert!(setup.failed && setup.message.contains("模拟启动失败"));
-    assert!(setup.try_launch(|| Ok(())));
-    assert!(!setup.try_launch(|| panic!()));
+    assert!(setup.begin_launch());
+    assert!(setup.finish_launch_check(Some(ready()), || Ok(())));
+    assert!(!setup.begin_launch());
 }
 
 #[test]
@@ -300,8 +337,35 @@ fn closing_during_download_revokes_ticket_but_waits_for_cleanup() -> Result<()> 
 }
 
 impl Setup {
-    fn try_launch(&mut self, start: impl FnOnce() -> Result<()>) -> bool {
+    fn begin_launch(&mut self) -> bool {
         if self.launching || self.busy.is_some() || !self.state.ready {
+            return false;
+        }
+        self.launching = true;
+        true
+    }
+
+    fn finish_launch_check(
+        &mut self,
+        state: Option<deploy::State>,
+        start: impl FnOnce() -> Result<()>,
+    ) -> bool {
+        if !self.launching {
+            return false;
+        }
+        self.launching = false;
+        let Some(state) = state else {
+            self.failed = true;
+            self.message = "启动检查中断，未启动 MiConnect。请重试。".into();
+            return false;
+        };
+        let changed = state.mode != self.state.mode
+            || state.root != self.state.root
+            || state.account != self.state.account;
+        self.state = state;
+        if !self.state.ready || changed {
+            self.failed = true;
+            self.message = "运行时或账号服务状态已变化，未启动 MiConnect。请核对最新状态。".into();
             return false;
         }
         if let Err(error) = start() {
@@ -315,6 +379,7 @@ impl Setup {
     }
 
     fn request_close(&mut self) -> bool {
+        self.launching = false;
         if self.busy == Some(Task::Download) {
             self.close_after_download = true;
             self.cancel_download();
@@ -608,6 +673,13 @@ impl Render for Setup {
                     })
                     .child(hint),
             );
+        if self.launching {
+            return root.child(
+                card()
+                    .child(heading("正在检查启动条件…"))
+                    .child("正在核对运行时文件和服务配置。"),
+            );
+        }
         if let Some(task) = self.busy {
             if task == Task::Download {
                 return root.child(
@@ -720,12 +792,26 @@ impl Render for Setup {
                     .id("launch")
                     .bg(rgb(0x0067c0))
                     .text_color(rgb(0xffffff))
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        if s.try_launch(|| managed::relaunch(None)) {
-                            cx.quit();
-                        } else {
-                            cx.notify();
+                    .on_click(cx.listener(|s, _, w, cx| {
+                        if !s.begin_launch() {
+                            return;
                         }
+                        cx.notify();
+                        let (tx, rx) = async_channel::bounded(1);
+                        thread::spawn(move || {
+                            let _ = tx.send_blocking(deploy::inspect());
+                        });
+                        cx.spawn_in(w, async move |this, cx| {
+                            let state = rx.recv().await.ok();
+                            let _ = this.update_in(cx, |s, _, cx| {
+                                if s.finish_launch_check(state, || managed::relaunch(None)) {
+                                    cx.quit();
+                                } else {
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
                     })),
             );
         }
