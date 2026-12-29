@@ -917,7 +917,7 @@ fn payload(to: &Target, paths: &[PathBuf]) -> Result<Value> {
         !paths.is_empty()
             && paths
                 .iter()
-                .all(|p| p.is_absolute() && p.to_str().is_some() && p.is_file()),
+                .all(|p| p.is_absolute() && p.to_str().is_some()),
         "invalid selection"
     );
     let parent = paths[0].parent().context("parent")?;
@@ -1625,23 +1625,25 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
                     .is_ok_and(|items| items.contains(&to));
             let mut prepared = None;
             let mut staged_path = None;
-            if valid && archive::needs_archive(&original) {
-                tx.send_modify(|c| c.tools.share_note = "正在打包文件夹 / 多目录文件…".into());
-                match archive::prepare(original.to_vec()).await {
-                    Ok(file) => {
-                        prepared = Some(file);
-                    }
+            if valid {
+                tx.send_modify(|c| {
+                    c.tools.share_note =
+                        format!("正在检查 {} 项，文件夹和多目录文件将打包…", original.len())
+                });
+                match archive::prepare(original.clone()).await {
+                    Ok(file) => prepared = file,
                     Err(error) => {
                         tx.send_modify(|c| {
                             c.tools.preparing_send = false;
-                            c.tools.unsent = Some(original);
-                            c.tools.share_note = format!("打包失败，未发送：{error}");
+                            c.tools.unsent = (!original.is_empty()).then_some(original);
+                            c.tools.share_note = format!("文件准备失败，未发送：{error:#}");
                         });
                         return;
                     }
                 }
             }
             let valid = valid
+                && tx.borrow().tools.targets.contains(&to)
                 && (prepared.is_none()
                     || rpc(pid, NEARBY, json!({}))
                         .await
@@ -1653,7 +1655,9 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
             let mut submitted = false;
             let note = if !valid {
                 "接收方已变化，未发送"
-            } else if let Ok(args) = payload(&to, paths) {
+            } else if prepared.as_ref().is_none_or(|file| file.path.is_file())
+                && let Ok(args) = payload(&to, paths)
+            {
                 if let Some(file) = prepared.take() {
                     let path = file.persist();
                     staged_path = Some(path.clone());
@@ -2460,6 +2464,48 @@ mod tests {
         assert!(!path.exists());
         Ok(())
     }
+    #[tokio::test]
+    async fn missing_file_in_batch_identifies_the_item_without_sending() -> Result<()> {
+        let tx = context();
+        handle(Some(7), &tx, Request::Share).await;
+        let target = tx.borrow().tools.targets[0].clone();
+        let temp = tempfile::tempdir()?;
+        let first = temp.path().join("保留.txt");
+        std::fs::write(&first, b"ok")?;
+        let files = [first, temp.path().join("已移走.txt")];
+        handle(Some(7), &tx, Request::Send(target, files.clone().into())).await;
+        let cache = tx.borrow();
+        assert!(calls("smartshare.midrop.createSendTask").is_empty());
+        assert_eq!(cache.tools.unsent.as_deref(), Some(files.as_slice()));
+        assert!(cache.tools.share_note.contains("已移走.txt"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn busy_archive_member_is_recoverable_and_never_submitted() -> Result<()> {
+        let tx = context();
+        handle(Some(7), &tx, Request::Share).await;
+        let target = tx.borrow().tools.targets[0].clone();
+        let temp = tempfile::tempdir()?;
+        let writer = std::fs::File::create(temp.path().join("还在写入.txt"))?;
+        let files = std::sync::Arc::from([temp.path().to_owned()]);
+        FAIL.set(true);
+        handle(
+            Some(7),
+            &tx,
+            Request::Send(target, std::sync::Arc::clone(&files)),
+        )
+        .await;
+        FAIL.set(false);
+        drop(writer);
+        assert!(calls("smartshare.midrop.createSendTask").is_empty());
+        let cache = tx.borrow();
+        assert_eq!(cache.tools.unsent.as_ref(), Some(&files));
+        assert!(cache.tools.share_note.contains("还在写入.txt"));
+        assert!(cache.tools.staged.is_empty());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn failed_archive_submission_cleans_staged_entry() -> Result<()> {
         let tx = context();

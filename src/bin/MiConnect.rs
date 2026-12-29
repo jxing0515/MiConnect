@@ -612,11 +612,7 @@ fn main() {
                                 });
                             } else {
                                 if let Some(files) = &mut pending_files {
-                                    for path in paths {
-                                        if !files.contains(&path) {
-                                            files.push(path)
-                                        }
-                                    }
+                                    files.extend(paths);
                                     continue;
                                 }
                                 pending_files = Some(paths);

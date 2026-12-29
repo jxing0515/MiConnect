@@ -48,10 +48,11 @@ impl Selection {
     }
 
     fn add_files(&mut self, paths: impl Iterator<Item = PathBuf>, online: &[Target]) -> bool {
+        let mut seen: std::collections::HashSet<_> = self.files.iter().cloned().collect();
         let mut accepted = false;
         for path in paths.filter(|path| path.is_absolute()) {
             accepted = true;
-            if !self.files.contains(&path) {
+            if seen.insert(path.clone()) {
                 self.files.push(path);
             }
         }
@@ -95,7 +96,13 @@ fn navigating_back_keeps_the_draft_but_not_the_receiver() {
     s.switch_page(Page::Devices);
     s.switch_page(Page::Share);
     assert_eq!(s.files, [PathBuf::from(r"D:\选中的文件.txt")]);
-    let picked = [r"D:\选中的文件.txt", r"D:\新增.txt", "relative.txt"].map(PathBuf::from);
+    let picked = [
+        r"D:\选中的文件.txt",
+        r"D:\新增.txt",
+        "relative.txt",
+        r"D:\新增.txt",
+    ]
+    .map(PathBuf::from);
     assert!(s.add_files(picked.into_iter(), std::slice::from_ref(&phone)));
     assert_eq!(s.files.len(), 2);
     assert_eq!(s.files[1], PathBuf::from(r"D:\新增.txt"));

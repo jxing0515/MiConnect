@@ -12,7 +12,7 @@ use std::{
 };
 use tempfile::TempDir;
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
 };
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
@@ -63,24 +63,42 @@ pub(super) fn needs_archive(paths: &[PathBuf]) -> bool {
             .any(|p| p.is_dir() || p.parent() != first.parent())
     })
 }
-pub(super) async fn prepare(paths: Vec<PathBuf>) -> Result<Prepared> {
+pub(super) async fn prepare(paths: Arc<[PathBuf]>) -> Result<Option<Prepared>> {
     let cancel = Cancel(Arc::new(AtomicBool::new(false)));
     let flag = cancel.0.clone();
-    let result = tokio::task::spawn_blocking(move || create(&paths, &flag)).await?;
-    result
+    tokio::task::spawn_blocking(move || {
+        let first = paths.first().context("请选择文件或文件夹")?;
+        for path in paths.iter() {
+            check_cancel(&flag)?;
+            ensure!(
+                path.is_absolute() && path.to_str().is_some(),
+                "文件路径无效"
+            );
+            let metadata = path
+                .metadata()
+                .with_context(|| format!("无法读取“{}”，请检查文件是否仍存在", path.display()))?;
+            if metadata.is_dir() || path.parent() != first.parent() {
+                return create(&paths, &flag).map(Some);
+            }
+            ensure!(metadata.is_file(), "“{}”不是普通文件", path.display());
+        }
+        Ok(None)
+    })
+    .await?
 }
 fn create(paths: &[PathBuf], cancel: &AtomicBool) -> Result<Prepared> {
     ensure!(!paths.is_empty(), "请选择文件或文件夹");
     let mut names = HashSet::new();
     let mut entries = Vec::new();
     for path in paths {
+        check_cancel(cancel)?;
         ensure!(path.is_absolute(), "请选择绝对路径");
         let name = name(path)?;
         ensure!(
             names.insert(name.to_lowercase()),
-            "选取项目包含重复名称，请分开发送"
+            "选取项目包含同名文件或文件夹“{name}”，请分开发送"
         );
-        checked_metadata(path)?;
+        checked_metadata(path).with_context(|| format!("无法打包“{name}”"))?;
         entries.push((path.clone(), name));
     }
     let directory = tempfile::Builder::new()
@@ -88,6 +106,7 @@ fn create(paths: &[PathBuf], cancel: &AtomicBool) -> Result<Prepared> {
         .tempdir()?;
     let absolute = directory.path().canonicalize()?;
     for (source, _) in &entries {
+        check_cancel(cancel)?;
         ensure!(
             !absolute.starts_with(source.canonicalize()?),
             "所选目录包含打包临时目录"
@@ -106,10 +125,11 @@ fn create(paths: &[PathBuf], cancel: &AtomicBool) -> Result<Prepared> {
     let mut buffer = vec![0u8; 1024 * 1024];
     while let Some((source, entry)) = entries.pop() {
         check_cancel(cancel)?;
-        let metadata = checked_metadata(&source)?;
+        let metadata = checked_metadata(&source).with_context(|| format!("无法打包“{entry}”"))?;
         if metadata.is_dir() {
             zip.add_directory(format!("{entry}/"), options)?;
             for child in fs::read_dir(&source)? {
+                check_cancel(cancel)?;
                 let path = child?.path();
                 let child_name = name(&path)?;
                 entries.push((path, format!("{entry}/{child_name}")));
@@ -118,8 +138,10 @@ fn create(paths: &[PathBuf], cancel: &AtomicBool) -> Result<Prepared> {
             ensure!(metadata.is_file(), "所选项目不是普通文件");
             let mut file = OpenOptions::new()
                 .read(true)
+                .share_mode(FILE_SHARE_READ)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(&source)?;
+                .open(&source)
+                .with_context(|| format!("无法读取“{entry}”，请检查权限或等待文件写入完成"))?;
             ensure!(
                 file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
                 "文件已变为链接"
