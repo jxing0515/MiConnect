@@ -164,39 +164,31 @@ fn needs_download(task: Task, has_source: bool, rejected: bool) -> bool {
     (!has_source || rejected) && matches!(task, Task::Install | Task::Repair)
 }
 
-fn can_continue_download(next: Task, mode: Mode, account: Account, cached: bool) -> bool {
-    cached
-        && matches!(next, Task::Install | Task::Repair)
-        && next.allowed(mode)
-        && account != Account::Conflict
+fn can_continue_download(next: Task, state: &deploy::State, cached: bool) -> bool {
+    cached && matches!(next, Task::Install | Task::Repair) && next.check(state).is_ok()
 }
 
 #[test]
 fn download_handoff_rechecks_runtime_and_source_before_continuing() {
+    let mut state = mock_setup().state;
     for (task, mode) in [(Task::Install, Mode::Fresh), (Task::Repair, Mode::Owned)] {
-        assert!(can_continue_download(task, mode, Account::Missing, true));
-        assert!(can_continue_download(task, mode, Account::External, true));
-        assert!(!can_continue_download(task, mode, Account::Conflict, true));
-        assert!(!can_continue_download(task, mode, Account::Managed, false));
-        assert!(!can_continue_download(
-            task,
-            Mode::External,
-            Account::Managed,
-            true
-        ));
+        state.mode = mode;
+        state.account = Account::Missing;
+        assert!(can_continue_download(task, &state, true));
+        state.account = Account::External;
+        assert!(can_continue_download(task, &state, true));
+        state.account = Account::Conflict;
+        assert!(!can_continue_download(task, &state, true));
+        state.account = Account::Managed;
+        assert!(!can_continue_download(task, &state, false));
+        state.mode = Mode::External;
+        assert!(!can_continue_download(task, &state, true));
     }
-    assert!(!can_continue_download(
-        Task::Install,
-        Mode::Owned,
-        Account::Managed,
-        true
-    ));
-    assert!(!can_continue_download(
-        Task::Uninstall,
-        Mode::Owned,
-        Account::Managed,
-        true
-    ));
+    state.mode = Mode::Owned;
+    assert!(!can_continue_download(Task::Install, &state, true));
+    assert!(!can_continue_download(Task::Uninstall, &state, true));
+    state.automatic_services.push("MAFSvr");
+    assert!(!can_continue_download(Task::Repair, &state, true));
 }
 
 #[test]
@@ -236,6 +228,7 @@ fn mock_setup() -> Setup {
             account: Account::Missing,
             store_blocked: false,
             blocked_services: vec![],
+            automatic_services: vec![],
             registered: 0,
             ready: false,
             root: None,
@@ -250,6 +243,32 @@ fn mock_setup() -> Setup {
         failed: false,
         message: String::new(),
     }
+}
+
+#[test]
+fn maintenance_requires_manual_owned_services_but_keeps_diagnostics() {
+    let mut state = mock_setup().state;
+    state.mode = Mode::Owned;
+    for task in [Task::Repair, Task::Uninstall, Task::FullUninstall] {
+        assert!(task.check(&state).is_ok());
+        state.blocked_services.push("MAFSvr");
+        assert!(
+            task.check(&state)
+                .unwrap_err()
+                .to_string()
+                .contains("MAFSvr")
+        );
+        state.blocked_services.clear();
+        state.automatic_services.push("XiaomiService");
+        assert!(task.check(&state).is_err());
+        assert!(Task::Status.check(&state).is_ok());
+        assert!(Task::Verify.check(&state).is_ok());
+        state.automatic_services.clear();
+    }
+    state.account = Account::Conflict;
+    assert!(Task::Repair.check(&state).is_err());
+    state.account = Account::External;
+    assert!(Task::Repair.check(&state).is_ok());
 }
 
 #[test]
@@ -454,7 +473,10 @@ impl Setup {
         let (progress, updates) = async_channel::bounded(1);
         thread::spawn(move || {
             let result = if let Some(ticket) = ticket {
-                deploy::download(&ticket, progress).map(Some)
+                after_download
+                    .map_or(Ok(()), |next| next.check(&deploy::inspect()))
+                    .and_then(|_| deploy::download(&ticket, progress))
+                    .map(Some)
             } else if task == Task::FullUninstall {
                 uninstall::run(Some(&progress))
                     .map(|removed| (!removed).then(|| "已取消卸载。".to_string()))
@@ -520,7 +542,7 @@ impl Setup {
                     Ok(Some(text)) if task == Task::Download => {
                         s.package = None;
                         if let Some(next) = after_download {
-                            if can_continue_download(next, s.state.mode, s.state.account, s.cached.is_some()) {
+                            if can_continue_download(next, &s.state, s.cached.is_some()) {
                                 s.run(next, None, w, cx);
                                 return;
                             }
@@ -613,6 +635,25 @@ impl Render for Setup {
                 "尚未安装互联运行时",
                 "下载或选择小米电脑管家安装包。驱动和 .NET 仅检测，不自动安装。",
             ),
+            Mode::Owned if self.state.store_blocked && Task::Repair.check(&self.state).is_err() => {
+                (
+                    "旧版运行时需要更新",
+                    "为避免拉起应用宝，已暂停启动。请先核对服务配置，再修复运行时。",
+                )
+            }
+            Mode::Owned
+                if !self.state.automatic_services.is_empty()
+                    && self.state.blocked_services.is_empty() =>
+            {
+                (
+                    if self.state.ready {
+                        "自管运行时可启动"
+                    } else {
+                        "自管运行时暂不可用"
+                    },
+                    "部分自管服务已改为自动启动，暂不能修复或卸载。请核对配置后点击“检查运行时”。",
+                )
+            }
             Mode::Owned if self.state.store_blocked => (
                 "旧版运行时需要更新",
                 "请选用原厂安装包并点击“修复运行时”，移除应用宝组件后再启动互联。",
@@ -831,7 +872,7 @@ impl Render for Setup {
             );
         }
         for task in [Task::Install, Task::Repair] {
-            if task.allowed(self.state.mode) && self.state.account != Account::Conflict {
+            if task.check(&self.state).is_ok() {
                 commands = commands.child(self.action(
                     task,
                     !self.state.ready,
@@ -848,7 +889,16 @@ impl Render for Setup {
                     .children(self.notes.clone()),
             );
         }
-        if self.state.mode != Mode::Conflict {
+        if self.state.mode == Mode::Owned
+            && let Err(reason) = Task::Uninstall.check(&self.state)
+        {
+            root = root.child(
+                card()
+                    .child(heading("暂不能修复或卸载"))
+                    .child(reason.to_string())
+                    .child("请核对配置后点击“检查运行时”。"),
+            );
+        } else if self.state.mode != Mode::Conflict {
             root = root.child(
                 card()
                     .child(heading("卸载"))

@@ -153,6 +153,7 @@ pub struct State {
     pub account: Account,
     pub store_blocked: bool,
     pub blocked_services: Vec<&'static str>,
+    pub automatic_services: Vec<&'static str>,
     pub registered: usize,
     pub ready: bool,
     pub root: Option<&'static str>,
@@ -294,16 +295,23 @@ fn classify(paths: &[Option<String>], marker: bool, occupied: bool) -> Mode {
 
 fn service_registrations(
     mut read: impl FnMut(&str) -> Option<(String, Option<u32>)>,
-) -> ([Option<String>; SPECS.len()], Vec<&'static str>) {
+) -> (
+    [Option<String>; SPECS.len()],
+    Vec<&'static str>,
+    Vec<&'static str>,
+) {
     let mut blocked = Vec::new();
+    let mut automatic = Vec::new();
     let paths = SPECS.map(|s| {
         let (path, start) = read(s.name)?;
-        if !matches!(start, Some(2 | 3)) {
-            blocked.push(s.name);
+        match start {
+            Some(3) => (),
+            Some(2) => automatic.push(s.name),
+            _ => blocked.push(s.name),
         }
         Some(path)
     });
-    (paths, blocked)
+    (paths, blocked, automatic)
 }
 
 #[test]
@@ -313,7 +321,7 @@ fn disabled_services_block_launch_without_changing_runtime_ownership() {
         (ROOTS[1], false, Mode::External),
     ] {
         for start in [None, Some(4), Some(0), Some(2), Some(3)] {
-            let (paths, blocked) = service_registrations(|name| {
+            let (paths, blocked, automatic) = service_registrations(|name| {
                 let spec = SPECS.iter().find(|s| s.name == name).unwrap();
                 Some((
                     expected_image_path(root, spec),
@@ -321,6 +329,7 @@ fn disabled_services_block_launch_without_changing_runtime_ownership() {
                 ))
             });
             assert_eq!(classify(&paths, owned, owned), mode);
+            assert_eq!(automatic.contains(&"MAFSvr"), start == Some(2));
             if matches!(start, Some(2 | 3)) {
                 assert!(blocked.is_empty());
             } else {
@@ -328,14 +337,15 @@ fn disabled_services_block_launch_without_changing_runtime_ownership() {
             }
         }
     }
-    let (paths, blocked) = service_registrations(|_| None);
+    let (paths, blocked, automatic) = service_registrations(|_| None);
+    assert!(automatic.is_empty());
     assert_eq!(classify(&paths, false, false), Mode::Fresh);
     assert!(blocked.is_empty());
 }
 
 pub fn inspect() -> State {
     let hive = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let (paths, blocked_services) = service_registrations(|name| {
+    let (paths, blocked_services, automatic_services) = service_registrations(|name| {
         match hive.open_subkey(format!(r"SYSTEM\CurrentControlSet\Services\{name}")) {
             Ok(k) => Some((
                 k.get_value::<String, _>("ImagePath").unwrap_or_default(),
@@ -374,6 +384,7 @@ pub fn inspect() -> State {
         account,
         store_blocked,
         blocked_services,
+        automatic_services,
         registered,
         ready,
         root,
@@ -392,6 +403,28 @@ pub enum Task {
     FullUninstall,
 }
 impl Task {
+    pub fn check(self, state: &State) -> Result<()> {
+        ensure!(self.allowed(state.mode), "部署状态已变化，请重新检查");
+        if self.changes() && state.mode == Mode::Owned {
+            ensure!(
+                state.blocked_services.is_empty(),
+                "请先检查服务启动配置：{}",
+                state.blocked_services.join("、")
+            );
+            ensure!(
+                state.automatic_services.is_empty(),
+                "自管服务须为手动启动才能修复或卸载：{}",
+                state.automatic_services.join("、")
+            );
+        }
+        if matches!(self, Self::Install | Self::Repair) {
+            ensure!(
+                state.account != Account::Conflict,
+                "MiService 已禁用、路径异常或归属冲突，请先修复原账号服务。"
+            );
+        }
+        Ok(())
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::Status => "检查运行时",
@@ -647,7 +680,7 @@ pub fn run(
         }
         return execute(task, package, account, pid, None);
     }
-    ensure!(task.allowed(inspect().mode), "部署状态已变化，请重新检查");
+    task.check(&inspect())?;
     let data = match package {
         Some(p) => URL_SAFE_NO_PAD.encode(p.to_str().context("路径编码无效")?),
         None => "-".to_string(),
@@ -727,18 +760,9 @@ pub fn apply(args: &[String]) -> Result<()> {
     let pid = args[3].parse()?;
     let _owner = open_owner(pid, args[4].parse()?)?;
     let state = inspect();
-    ensure!(task.allowed(state.mode), "无法操作外部或冲突的运行时");
-    let account = if matches!(task, Task::Install | Task::Repair) {
-        match state.account {
-            Account::Missing | Account::Managed => true,
-            Account::External => false,
-            Account::Conflict => {
-                bail!("MiService 已禁用、路径异常或归属冲突，请先修复原账号服务。")
-            }
-        }
-    } else {
-        false
-    };
+    task.check(&state)?;
+    let account = matches!(task, Task::Install | Task::Repair)
+        && matches!(state.account, Account::Missing | Account::Managed);
     let path = if args[6] == "-" {
         None
     } else {
