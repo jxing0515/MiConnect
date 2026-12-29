@@ -447,9 +447,7 @@ fn clips(v: &Value) -> Vec<Clip> {
         .collect()
 }
 fn task_state(row: &Value) -> usize {
-    text(&row["state"])
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(99)
+    usize::from(transfer_state(&row["state"]).unwrap_or(99))
 }
 
 fn active_task(state: usize, id: Option<&TransferId>) -> bool {
@@ -475,13 +473,17 @@ fn task_rows(status: &Value, progress: &Value) -> Vec<TransferTask> {
     let all = status["statuses"].as_array().into_iter().flatten();
     let peers: std::sync::Arc<[TransferId]> = all
         .clone()
-        .filter(|s| task_state(s) <= 5)
+        .filter(|s| !transfer_finished(s))
         .filter_map(TransferId::parse)
         .collect();
     let rows = all.filter(|s| s["event"] != "taskArrived");
     rows.clone()
         .filter(|s| task_state(s) <= 5)
-        .chain(rows.filter(|s| task_state(s) > 5))
+        .chain(
+            rows.clone()
+                .filter(|s| transfer_state(&s["state"]).is_none()),
+        )
+        .chain(rows.filter(|s| transfer_finished(s)))
         .take(30)
         .map(|s| {
             let state = task_state(s);
@@ -504,7 +506,7 @@ fn task_rows(status: &Value, progress: &Value) -> Vec<TransferTask> {
                 label: row,
                 progress: None,
                 active,
-                finished: (6..=12).contains(&state),
+                finished: transfer_finished(s),
                 cancelling: false,
             };
             if active {
@@ -670,7 +672,7 @@ impl Tools {
             let Some(id) = TransferId::parse(row) else {
                 continue;
             };
-            let state = text(&row["state"]).and_then(|v| v.parse::<u8>().ok());
+            let state = transfer_state(&row["state"]);
             if state == Some(2) && id.direction == Some(1) {
                 if let Some(item) = Incoming::parse(&row["task"]) {
                     if item.device == id.device && item.task == id.task {
@@ -745,9 +747,8 @@ impl Tools {
                 | "smartshare.midrop.event.taskSucceeded"
                 | "smartshare.midrop.event.taskFailed"
         ) {
-            let terminal = m.ends_with("taskSucceeded")
-                || m.ends_with("taskFailed")
-                || p["state"].as_u64().is_some_and(|s| (6..=12).contains(&s));
+            let terminal =
+                m.ends_with("taskSucceeded") || m.ends_with("taskFailed") || transfer_finished(p);
             self.update_staged(p, terminal);
         }
         if m == "smartshare.midrop.event.taskSucceeded"
@@ -830,9 +831,7 @@ impl Tools {
             let id = text(&task["deviceId"]);
             let number = text(&task["taskId"]).and_then(|v| v.parse::<i32>().ok());
             let nonce = text(&task["nounce"]).and_then(|v| v.parse::<i32>().ok());
-            let state = text(&p["state"])
-                .or_else(|| text(&task["state"]))
-                .and_then(|v| v.parse::<u8>().ok());
+            let state = transfer_state(p.get("state").unwrap_or(&task["state"]));
             let waiting = m.ends_with("taskStateChanged") && (state.is_none() || state == Some(2));
             let changed = !waiting
                 && self.remove_incoming(|d| {
@@ -962,12 +961,11 @@ async fn fetch_tasks(pid: Option<u32>, tx: &watch::Sender<Cache>) {
         Ok(v)
     });
     // The panel only shows 30 rows and clears them on close. Maintenance needs the full snapshot.
-    let active = status.as_ref().is_ok_and(|s| {
-        s["statuses"]
-            .as_array()
-            .is_some_and(|rows| rows.iter().any(|row| task_state(row) <= 5))
-    });
-    let progress = if active && tx.borrow().tools.share_open {
+    let rows = status.as_ref().ok().and_then(|s| s["statuses"].as_array());
+    let active = rows.is_some_and(|rows| rows.iter().any(|row| !transfer_finished(row)));
+    let progress = if tx.borrow().tools.share_open
+        && rows.is_some_and(|rows| rows.iter().any(|row| task_state(row) <= 5))
+    {
         rpc(pid, "smartshare.midrop.task.progress.get", json!({}))
             .await
             .unwrap_or_default()
@@ -976,10 +974,15 @@ async fn fetch_tasks(pid: Option<u32>, tx: &watch::Sender<Cache>) {
     };
     tx.send_modify(|c| {
         let t = &mut c.tools;
+        const UNAVAILABLE: &str = "任务列表暂不可用，正在重试，暂不能维护";
         let Ok(status) = status else {
-            t.share_note = "任务列表暂不可用，保留上次状态".into();
+            t.active_transfers = true;
+            t.share_note = UNAVAILABLE.into();
             return;
         };
+        if t.share_note == UNAVAILABLE {
+            t.share_note.clear();
+        }
         if revision == t.incoming_revision {
             t.active_transfers = active || t.check_idle_after.is_some_and(|at| requested < at);
             t.reconcile_incoming(&status);
@@ -1196,7 +1199,7 @@ async fn cancel_task(pid: Option<u32>, tx: &watch::Sender<Cache>, selected: Tran
             .filter_map(|row| {
                 let key = TransferId::parse(row)?;
                 let state = task_state(row);
-                (key.device == id.device && key.task == id.task && !(6..=12).contains(&state))
+                (key.device == id.device && key.task == id.task && !transfer_finished(row))
                     .then_some((row, key, state))
             });
         candidates.next().is_some_and(|(row, key, state)| {
@@ -1993,6 +1996,45 @@ mod tests {
     fn simulate(tx: &watch::Sender<Cache>, name: &str, data: Value) {
         tx.send_if_modified(|c| c.tools.event(name, &data));
     }
+    #[tokio::test]
+    async fn unavailable_initial_snapshot_retries_and_clears_warning() {
+        let tx = context();
+        TASK_STATUS.with_borrow_mut(|v| *v = Some(json!({})));
+        handle(Some(7), &tx, Request::Share).await;
+        assert!(tx.borrow().tools.transfers_busy());
+        assert!(tx.borrow().tools.share_note.contains("任务列表暂不可用"));
+        TASK_STATUS.with_borrow_mut(|v| *v = None);
+        tick(Some(7), &tx).await;
+        assert!(!tx.borrow().tools.transfers_busy());
+        assert!(tx.borrow().tools.share_note.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unknown_status_blocks_maintenance_until_a_verified_refresh() {
+        let tx = context();
+        for row in [json!({}), json!({"state":99}), json!({"state":"bad"})] {
+            let mut rows = vec![json!({"state":12}); 30];
+            rows.push(row);
+            TASK_STATUS.with_borrow_mut(|v| *v = Some(json!({"statuses":rows})));
+            handle(Some(7), &tx, Request::Share).await;
+            assert!(tx.borrow().tools.transfers_busy());
+            assert!(!tx.borrow().locally_idle());
+            let task = tx.borrow().tools.tasks[0].clone();
+            assert!(task.label.contains("状态未知"));
+            assert!(!task.can_cancel() && !task.removable());
+            handle(Some(7), &tx, Request::Close).await;
+            TASK_STATUS.with_borrow_mut(|v| *v = Some(json!({"statuses":[{"state":"12"}]})));
+            tick(Some(7), &tx).await;
+            assert!(!tx.borrow().tools.transfers_busy());
+        }
+        simulate(
+            &tx,
+            "smartshare.midrop.event.taskStateChanged",
+            json!({"state":99}),
+        );
+        assert!(tx.borrow().tools.transfers_busy());
+    }
+
     #[tokio::test]
     async fn maintenance_guard_survives_hidden_tasks_and_closed_page() {
         let tx = context();

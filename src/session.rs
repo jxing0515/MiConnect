@@ -479,8 +479,18 @@ async fn inspect_idle(owner: Option<u32>) -> Result<bool> {
     Ok(idle)
 }
 
+fn transfer_state(value: &Value) -> Option<u8> {
+    let state = match value {
+        Value::String(s) if matches!(s.as_bytes(), [b'0'..=b'9'] | [b'1', b'0'..=b'2']) => {
+            s.parse().ok()?
+        }
+        _ => u8::try_from(value.as_u64()?).ok()?,
+    };
+    (state <= 12).then_some(state)
+}
+
 fn transfer_finished(task: &Value) -> bool {
-    matches!(task["state"].as_i64(), Some(6..=12))
+    matches!(transfer_state(&task["state"]), Some(6..=12))
 }
 
 #[derive(Debug, PartialEq)]
@@ -817,7 +827,9 @@ mod tests {
         }
         for state in 6..=12 {
             assert!(transfer_finished(&json!({"state":state})));
+            assert!(transfer_finished(&json!({"state":state.to_string()})));
         }
+        assert!(!transfer_finished(&json!({"state":"+12"})));
         assert!(!transfer_finished(&json!({"state":99})));
         assert!(!transfer_finished(&json!({})));
     }
