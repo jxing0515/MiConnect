@@ -732,6 +732,8 @@ impl Panel {
                             ));
                     } else if task.cancelling {
                         heading = heading.child(note("取消中…"));
+                    } else if task.active {
+                        row = row.child(note("无法唯一识别此任务，暂不能取消"));
                     }
                     row = row.child(heading);
                     if let (Some((current, total)), Some(percent)) = (task.progress, task.percent())

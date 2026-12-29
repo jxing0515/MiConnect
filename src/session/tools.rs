@@ -114,6 +114,11 @@ struct StagedArchive {
 }
 
 impl TransferId {
+    // cancelTask cannot distinguish direction or nonce.
+    fn same_cancel_key(&self, other: &Self) -> bool {
+        self.device == other.device && self.task == other.task
+    }
+
     fn matches_progress(&self, key: &Self) -> bool {
         self.device == key.device
             && self.task == key.task
@@ -167,7 +172,15 @@ impl TransferTask {
         self.finished && self.id.is_some()
     }
     pub fn can_cancel(&self) -> bool {
-        self.active && self.id.is_some() && !self.cancelling
+        self.active
+            && !self.cancelling
+            && self.id.as_ref().is_some_and(|id| {
+                self.peers
+                    .iter()
+                    .filter(|peer| peer.same_cancel_key(id))
+                    .nth(1)
+                    .is_none()
+            })
     }
     pub fn percent(&self) -> Option<u8> {
         self.progress
@@ -1199,8 +1212,7 @@ async fn cancel_task(pid: Option<u32>, tx: &watch::Sender<Cache>, selected: Tran
             .filter_map(|row| {
                 let key = TransferId::parse(row)?;
                 let state = task_state(row);
-                (key.device == id.device && key.task == id.task && !transfer_finished(row))
-                    .then_some((row, key, state))
+                (key.same_cancel_key(&id) && !transfer_finished(row)).then_some((row, key, state))
             });
         candidates.next().is_some_and(|(row, key, state)| {
             key == id && row["event"] != "taskArrived" && active_task(state, Some(&key))
@@ -2195,11 +2207,24 @@ mod tests {
             vec![json!({"deviceId":22,"taskId":18,"type":0,"state":5,"task":{"nounce":1}})];
         rows.resize(30, json!({"state":5,"deviceId":33,"taskId":77}));
         rows.push(json!({"deviceId":"22","taskId":18,"type":1,"state":4,"task":{"nounce":2}}));
-        TASK_STATUS.with_borrow_mut(|v| *v = Some(json!({"statuses":rows})));
+        let set_status =
+            |rows: &[Value]| TASK_STATUS.with_borrow_mut(|v| *v = Some(json!({"statuses":rows})));
+        set_status(&rows[..1]);
         handle(Some(7), &tx, Request::Share).await;
         let selected = tx.borrow().tools.tasks[0].clone();
+        assert!(selected.can_cancel());
+        set_status(&rows);
         handle(Some(7), &tx, Request::Cancel(selected)).await;
         assert!(calls("smartshare.midrop.cancelTask").is_empty());
+        assert!(!tx.borrow().tools.tasks[0].can_cancel());
+        rows[30]["state"] = json!(99);
+        set_status(&rows);
+        fetch_tasks(Some(7), &tx).await;
+        assert!(!tx.borrow().tools.tasks[0].can_cancel());
+        rows[30]["state"] = json!(12);
+        set_status(&rows);
+        fetch_tasks(Some(7), &tx).await;
+        assert!(tx.borrow().tools.tasks[0].can_cancel());
     }
 
     #[tokio::test]
