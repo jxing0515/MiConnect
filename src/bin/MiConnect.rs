@@ -943,6 +943,14 @@ fn main() {
                             }
                         }
                         Msg::Blur => {
+                            if panel.is_some_and(|w| {
+                                w.update(cx, |p, w, _| {
+                                    w.is_window_active() || !p.selection.dismiss_on_blur()
+                                })
+                                .unwrap_or(false)
+                            }) {
+                                continue;
+                            }
                             dismissed = Some(Instant::now());
                             if let Some(w) = panel.take() {
                                 let _ = w.update(cx, |_, w, _| w.remove_window());
@@ -1048,7 +1056,8 @@ fn main() {
                                 // The panel already has the cached view. Never wait for an RPC here.
                                 let _ = tx.try_send(Msg::SyncDevices);
                                 if let Some(paths) = pending_files.take() {
-                                    let _ = w.update(cx, |p, _, cx| p.set_send_files(paths, cx));
+                                    let _ = w
+                                        .update(cx, |p, _, cx| p.drop_files(paths.into_iter(), cx));
                                 } else if show_clips && view.listening {
                                     let _ =
                                         w.update(cx, |p, _, cx| p.navigate(panel::Page::Clips, cx));

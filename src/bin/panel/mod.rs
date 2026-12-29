@@ -38,6 +38,31 @@ pub struct Selection {
     cast_code: String,
 }
 impl Selection {
+    fn switch_page(&mut self, page: Page) {
+        *self = Self {
+            page,
+            files: std::mem::take(&mut self.files),
+            more_section: self.more_section,
+            ..Default::default()
+        };
+    }
+
+    fn add_files(&mut self, paths: impl Iterator<Item = PathBuf>, online: &[Target]) -> bool {
+        let mut accepted = false;
+        for path in paths.filter(|path| path.is_absolute()) {
+            accepted = true;
+            if !self.files.contains(&path) {
+                self.files.push(path);
+            }
+        }
+        if accepted {
+            // A disconnect may clear the receiver while the native picker is open.
+            let recipient = self.target.take();
+            self.picked_target(recipient, online);
+        }
+        accepted
+    }
+
     pub(super) fn dismiss_on_blur(&self) -> bool {
         // External drag starts in another window, before GPUI receives DragEnter.
         !self.picking && self.page != Page::Share
@@ -52,6 +77,29 @@ impl Selection {
             && !self.files.is_empty()
             && self.target.as_ref().is_some_and(|to| online.contains(to))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn navigating_back_keeps_the_draft_but_not_the_receiver() {
+    let phone = Target {
+        id: 7,
+        name: "手机".into(),
+    };
+    let mut s = Selection {
+        page: Page::Share,
+        files: vec![r"D:\选中的文件.txt".into()],
+        target: Some(phone.clone()),
+        ..Default::default()
+    };
+    s.switch_page(Page::Devices);
+    s.switch_page(Page::Share);
+    assert_eq!(s.files, [PathBuf::from(r"D:\选中的文件.txt")]);
+    let picked = [r"D:\选中的文件.txt", r"D:\新增.txt", "relative.txt"].map(PathBuf::from);
+    assert!(s.add_files(picked.into_iter(), std::slice::from_ref(&phone)));
+    assert_eq!(s.files.len(), 2);
+    assert_eq!(s.files[1], PathBuf::from(r"D:\新增.txt"));
+    assert!(!s.ready(&[phone]));
 }
 
 #[cfg(test)]
@@ -182,18 +230,11 @@ impl Panel {
         paths: impl Iterator<Item = PathBuf>,
         cx: &mut Context<Self>,
     ) {
-        let mut files = self.selection.files.clone();
-        let before = files.len();
-        for path in paths.filter(|p| p.is_absolute()) {
-            if !files.contains(&path) {
-                files.push(path)
-            }
-        }
-        if files.len() > before {
-            let recipient = self.selection.target.clone();
-            self.set_send_files(files, cx);
-            self.selection
-                .picked_target(recipient, &self.view.tools.targets);
+        if self.selection.add_files(paths, &self.view.tools.targets) {
+            self.navigate(Page::Share, cx);
+            self.selection.share_confirm = None;
+            self.selection.answer = None;
+            cx.notify();
         }
     }
     pub(super) fn set_send_files(&mut self, files: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -214,12 +255,7 @@ impl Panel {
                 .cmd
                 .try_send(Action::More(session::MoreRequest::CloseCastWindows));
         }
-        let more_section = self.selection.more_section;
-        self.selection = Selection {
-            page,
-            more_section,
-            ..Default::default()
-        };
+        self.selection.switch_page(page);
         let request = match page {
             Page::Devices | Page::Controls | Page::More => Request::Close,
             Page::Share => Request::Share,
@@ -243,7 +279,6 @@ impl Panel {
         if self.selection.picking {
             return;
         }
-        let recipient = self.selection.target.clone();
         self.selection.picking = true;
         cx.notify();
         let (tx, rx) = async_channel::bounded(1);
@@ -265,16 +300,7 @@ impl Panel {
             let _ = this.update_in(cx, |p, w, cx| {
                 p.selection.picking = false;
                 if let Some(files) = picked {
-                    if !p.selection.files.is_empty() {
-                        for path in files {
-                            if !p.selection.files.contains(&path) {
-                                p.selection.files.push(path);
-                            }
-                        }
-                    } else {
-                        p.selection.files = files;
-                    }
-                    p.selection.picked_target(recipient, &p.view.tools.targets);
+                    p.drop_files(files.into_iter(), cx);
                 }
                 w.activate_window();
                 cx.notify();
@@ -329,7 +355,14 @@ impl Panel {
             let picked = rx.recv().await.ok().flatten();
             let _ = this.update_in(cx, |p, w, cx| {
                 p.selection.picking = false;
-                if let Some(path) = picked {
+                if p.view.tools.download_folder.as_deref() != Some(previous.as_str()) {
+                    if p.view.tools.download_folder.is_none() {
+                        let _ = p.cmd.try_send(Action::Tool(Request::Receiver(true)));
+                    }
+                    if picked.is_some() {
+                        p.view.tools.share_note = "接收目录已变化或暂不可用，请重新选择".into();
+                    }
+                } else if let Some(path) = picked {
                     p.selection.share_confirm = Some((
                         format!("将互传接收目录更改为 {}？", path.display()),
                         Request::SetDownloadFolder(previous, path),
@@ -414,7 +447,9 @@ impl Panel {
                         .child(button("确认").id("share-confirm-yes").on_click(cx.listener(
                             |p, _, _, cx| {
                                 if let Some((_, request)) = p.selection.share_confirm.take() {
-                                    let _ = p.cmd.try_send(Action::Tool(request));
+                                    if p.cmd.try_send(Action::Tool(request)).is_err() {
+                                        p.view.tools.share_note = "互联已断开，操作未提交".into();
+                                    }
                                     cx.notify();
                                 }
                             },

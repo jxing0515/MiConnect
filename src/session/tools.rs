@@ -1061,21 +1061,27 @@ async fn read_field(pid: Option<u32>, method: &'static str, field: &str) -> Resu
     rpc(pid, method, json!({})).await
 }
 
+async fn read_receiver_name(pid: Option<u32>) -> Option<String> {
+    let data = read_field(pid, "smartshare.midrop.getDeviceName", "deviceName")
+        .await
+        .ok()?;
+    let name = data["deviceName"].as_str()?.trim();
+    (!name.is_empty() && name.chars().count() <= 128 && !name.chars().any(char::is_control))
+        .then(|| name.to_owned())
+}
+
 async fn read_receiver(pid: Option<u32>, tx: &watch::Sender<Cache>) {
     let (scope, folder, name) = tokio::join!(
         read_field(pid, DISCOVERY_STATUS, "status"),
         read_field(pid, DOWNLOAD_FOLDER, "downloadFolder"),
-        read_field(pid, "smartshare.midrop.getDeviceName", "deviceName")
+        read_receiver_name(pid)
     );
     tx.send_modify(|c| {
         c.tools.receive_scope = scope.ok().and_then(|v| ReceiveScope::parse(&v));
         c.tools.download_folder = folder
             .ok()
             .and_then(|v| v["downloadFolder"].as_str().map(str::to_owned));
-        c.tools.receiver_name = name
-            .ok()
-            .and_then(|v| v["deviceName"].as_str().map(str::trim).map(str::to_owned))
-            .filter(|name| !name.is_empty() && name.chars().count() <= 128);
+        c.tools.receiver_name = name;
         c.tools.receiver_note =
             if c.tools.receive_scope.is_none() || c.tools.download_folder.is_none() {
                 "部分接收设置暂不可用，请刷新".into()
@@ -1414,7 +1420,10 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
             previous,
             requested,
         } => {
-            let Some(pid) = pid else { return };
+            let Some(pid) = pid else {
+                tx.send_modify(|c| c.tools.receiver_note = "互联宿主未连接，接收名称未修改".into());
+                return;
+            };
             let name = requested.trim().to_owned();
             let valid = {
                 let t = &tx.borrow().tools;
@@ -1425,8 +1434,16 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
                     && t.receiver_name.as_deref() == Some(previous.as_str())
                     && previous != name
             };
+            let current = if valid {
+                read_receiver_name(Some(pid)).await
+            } else {
+                None
+            };
             let note = if !valid {
                 "接收名称无效、未变化或已更新，未修改"
+            } else if current.as_deref() != Some(previous.as_str()) {
+                tx.send_modify(|c| c.tools.receiver_name = current);
+                "接收名称已变化或无法核对，未修改，请刷新后重试"
             } else if rpc(
                 Some(pid),
                 "smartshare.midrop.setDeviceName",
@@ -1437,11 +1454,7 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
             {
                 "接收名称未确认，请刷新"
             } else {
-                let actual = rpc(Some(pid), "smartshare.midrop.getDeviceName", json!({}))
-                    .await
-                    .ok()
-                    .and_then(|v| v["deviceName"].as_str().map(str::trim).map(str::to_owned));
-                match actual {
+                match read_receiver_name(Some(pid)).await {
                     Some(actual) if actual == name => {
                         tx.send_modify(|c| c.tools.receiver_name = Some(actual));
                         "已更新接收名称"
@@ -2192,6 +2205,25 @@ mod tests {
         handle(Some(7), &tx, Request::Receiver(false)).await;
         assert!(tx.borrow().tools.share_open);
     }
+    #[tokio::test]
+    async fn receiver_name_changed_during_confirmation_is_not_overwritten() {
+        let tx = context();
+        handle(Some(7), &tx, Request::Receiver(true)).await;
+        RECEIVER.with_borrow_mut(|v| *v = "别处修改".into());
+        handle(
+            Some(7),
+            &tx,
+            Request::SetReceiverName {
+                previous: "测试电脑".into(),
+                requested: "本次修改".into(),
+            },
+        )
+        .await;
+        assert!(calls("smartshare.midrop.setDeviceName").is_empty());
+        assert_eq!(tx.borrow().tools.receiver_name.as_deref(), Some("别处修改"));
+        assert!(tx.borrow().tools.receiver_note.contains("未修改"));
+    }
+
     #[tokio::test]
     async fn receiver_name_reads_and_writes_with_readback() {
         let tx = context();
