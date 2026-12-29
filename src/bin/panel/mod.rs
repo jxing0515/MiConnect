@@ -8,6 +8,7 @@ mod name_field;
 mod share;
 
 const ANSWER_RETRY: &str = "请求未提交，请重试或返回。";
+type ShareConfirmation = std::rc::Rc<(String, Request)>;
 
 #[derive(Clone, Copy, PartialEq, Default)]
 pub enum Page {
@@ -30,7 +31,7 @@ pub struct Selection {
     answer: Option<(session::Incoming, bool)>,
     clip_delete: Option<session::Clip>,
     clip_paste: Option<session::Clip>,
-    share_confirm: Option<(String, Request)>,
+    share_confirm: Option<ShareConfirmation>,
     pub more_section: session::Section,
     pub(super) feature_tab: usize,
     more_confirm: Option<(String, session::MoreRequest)>,
@@ -40,6 +41,36 @@ pub struct Selection {
     cast_code: String,
 }
 impl Selection {
+    fn confirm_share(&mut self, question: String, request: Request) {
+        self.share_confirm = Some(std::rc::Rc::new((question, request)));
+    }
+
+    fn confirming(&self, expected: &ShareConfirmation) -> bool {
+        self.share_confirm
+            .as_ref()
+            .is_some_and(|active| std::rc::Rc::ptr_eq(active, expected))
+    }
+
+    fn submit_share(
+        &mut self,
+        expected: &ShareConfirmation,
+        cmd: &Sender<Action>,
+        tools: &mut session::Tools,
+    ) {
+        if !self.confirming(expected) {
+            return;
+        }
+        if cmd.try_send(Action::Tool(expected.1.clone())).is_err() {
+            tools.share_note = ANSWER_RETRY.into();
+            return;
+        }
+        self.share_confirm = None;
+        self.name_editor = None;
+        if tools.share_note == ANSWER_RETRY {
+            tools.share_note.clear();
+        }
+    }
+
     fn switch_page(&mut self, page: Page) {
         *self = Self {
             page,
@@ -83,6 +114,45 @@ impl Selection {
 }
 
 #[cfg(test)]
+#[test]
+fn share_confirmation_preserves_edits_and_rejects_stale_clicks() {
+    let mut s = Selection::default();
+    let mut tools = session::Tools::default();
+    let (cmd, rx) = async_channel::unbounded();
+    rx.close();
+    s.confirm_share(
+        "确认".into(),
+        Request::SetReceiverName {
+            previous: "电脑".into(),
+            requested: "工作电脑".into(),
+        },
+    );
+    let first = s.share_confirm.clone().unwrap();
+    s.submit_share(&first, &cmd, &mut tools);
+    assert!(s.share_confirm.is_some());
+    assert_eq!(tools.share_note, ANSWER_RETRY);
+    let (cmd, rx) = async_channel::unbounded();
+    s.confirm_share(
+        "确认".into(),
+        Request::SetScope(ReceiveScope::Off, ReceiveScope::Account),
+    );
+    let next = s.share_confirm.clone().unwrap();
+    s.submit_share(&first, &cmd, &mut tools);
+    assert!(rx.is_empty());
+    s.submit_share(&next, &cmd, &mut tools);
+    s.submit_share(&next, &cmd, &mut tools);
+    assert!(s.share_confirm.is_none());
+    assert!(tools.share_note.is_empty());
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Action::Tool(Request::SetScope(
+            ReceiveScope::Off,
+            ReceiveScope::Account
+        )))
+    ));
+    assert!(rx.is_empty());
+}
+
 #[test]
 fn navigating_back_keeps_the_draft_but_not_the_receiver() {
     let phone = Target {
@@ -372,10 +442,10 @@ impl Panel {
                         p.view.tools.share_note = "接收目录已变化或暂不可用，请重新选择".into();
                     }
                 } else if let Some(path) = picked {
-                    p.selection.share_confirm = Some((
+                    p.selection.confirm_share(
                         format!("将互传接收目录更改为 {}？", path.display()),
                         Request::SetDownloadFolder(previous, path),
-                    ));
+                    );
                 }
                 w.activate_window();
                 cx.notify();
@@ -394,7 +464,11 @@ impl Panel {
         let share = self.selection.page == Page::Share;
         let receiver = self.settings == Some(SettingsPage::Receive);
         let mut list = div()
-            .id(if share && self.selection.answer.is_some() {
+            .id(if self.selection.share_confirm.is_some() {
+                "share-confirm"
+            } else if self.selection.name_editor.is_some() {
+                "receiver-name-editor"
+            } else if share && self.selection.answer.is_some() {
                 "incoming-confirm"
             } else if share {
                 "share-list"
@@ -434,7 +508,9 @@ impl Panel {
             },
         )));
         if share {
-            if let Some((_, field)) = &self.selection.name_editor {
+            if let Some((_, field)) = &self.selection.name_editor
+                && self.selection.share_confirm.is_none()
+            {
                 list=list.child(note("输入新的接收名称（1–128 字符），【】表示选区")).child(field.clone())
                     .child(note(t.receiver_note.clone()))
                     .child(div().flex().gap_2().child(button("取消").id("name-back").on_click(cx.listener(|p,_,_,cx|{
@@ -442,35 +518,72 @@ impl Panel {
                     }))).child(button("下一步").id("name-save").on_click(cx.listener(|p,_,_,cx|{
                         if let Some((previous,input))=p.selection.name_editor.clone(){
                             if let Some(requested)=input.read(cx).value().filter(|v|v!=&previous){
-                                p.selection.name_editor=None;
-                                p.selection.share_confirm=Some((format!("将接收名称从「{previous}」改为「{requested}」？"),Request::SetReceiverName{previous,requested}));
+                                p.view.tools.receiver_note.clear();
+                                p.selection.confirm_share(format!("将接收名称从「{previous}」改为「{requested}」？"),Request::SetReceiverName{previous,requested});
                             }else{p.view.tools.receiver_note="请完成输入并填写不同的有效名称".into();}
                             cx.notify();
                         }
                     }))));
-            } else if let Some((question, _)) = &self.selection.share_confirm {
-                list = list.child(note(question.clone())).child(
+            } else if let Some(expected) = self.selection.share_confirm.clone() {
+                let back = expected.clone();
+                let action = match &expected.1 {
+                    Request::SetReceiverName { .. } => "保存名称",
+                    Request::SetDownloadFolder(..) => "更改目录",
+                    Request::SetScope(..) => "更改范围",
+                    Request::OpenReceived(_) => "打开文件",
+                    Request::Cancel(_) => "取消传输",
+                    _ => "确认",
+                };
+                list = list.child(
+                    fluent::card(self.dark)
+                        .p_4()
+                        .flex_none()
+                        .child(expected.0.clone()),
+                );
+                if t.share_note == ANSWER_RETRY {
+                    list = list.child(note(ANSWER_RETRY));
+                }
+                footer = Some(
                     div()
                         .flex()
+                        .flex_none()
+                        .justify_end()
+                        .pt_3()
                         .gap_2()
                         .child(
-                            button("返回")
-                                .id("share-confirm-back")
-                                .on_click(cx.listener(|p, _, _, cx| {
+                            button(if self.selection.name_editor.is_some() {
+                                "继续编辑"
+                            } else {
+                                "返回"
+                            })
+                            .id("share-confirm-back")
+                            .on_click(cx.listener(
+                                move |p, _, w, cx| {
+                                    if !p.selection.confirming(&back) {
+                                        return;
+                                    }
                                     p.selection.share_confirm = None;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(button("确认").id("share-confirm-yes").on_click(cx.listener(
-                            |p, _, _, cx| {
-                                if let Some((_, request)) = p.selection.share_confirm.take() {
-                                    if p.cmd.try_send(Action::Tool(request)).is_err() {
-                                        p.view.tools.share_note = "互联已断开，操作未提交".into();
+                                    if p.view.tools.share_note == ANSWER_RETRY {
+                                        p.view.tools.share_note.clear();
+                                    }
+                                    if let Some((_, field)) = &p.selection.name_editor {
+                                        field.read(cx).focus.clone().focus(w, cx);
                                     }
                                     cx.notify();
-                                }
-                            },
-                        ))),
+                                },
+                            )),
+                        )
+                        .child(
+                            button(action)
+                                .id("share-confirm-yes")
+                                .bg(rgb(0x086bd5))
+                                .text_color(rgb(0xffffff))
+                                .on_click(cx.listener(move |p, _, _, cx| {
+                                    p.selection
+                                        .submit_share(&expected, &p.cmd, &mut p.view.tools);
+                                    cx.notify();
+                                })),
+                        ),
                 );
             } else if receiver {
                 if t.receiver_name.is_none()
@@ -523,12 +636,12 @@ impl Panel {
                                         p.view.tools.receiver_note =
                                             "电脑名称为空或与当前接收名称相同".into();
                                     } else {
-                                        p.selection.share_confirm = Some((
+                                        p.selection.confirm_share(
                                             format!(
                                                 "将本机小米互传接收名称从“{current}”改为电脑名“{computer}”？"
                                             ),
                                             Request::SetReceiverName { previous:current.clone(), requested:computer },
-                                        ));
+                                        );
                                     }
                                     cx.notify();
                                 }),
@@ -568,10 +681,10 @@ impl Panel {
                                         } else {
                                             "将立即更改本机互传接收范围。"
                                         };
-                                        p.selection.share_confirm = Some((
+                                        p.selection.confirm_share(
                                             format!("切换接收范围为「{}」？{hint}", scope.label()),
                                             Request::SetScope(current, scope),
-                                        ));
+                                        );
                                         cx.notify();
                                     }),
                                 ));
@@ -738,13 +851,13 @@ impl Panel {
                             .child(note(format!("最近收到：{}", received.name)).flex_1().truncate())
                             .child(button("查看文件").id("open-received").on_click(cx.listener(
                                 move |p, _, _, cx| {
-                                    p.selection.share_confirm = Some((
+                                    p.selection.confirm_share(
                                         format!(
                                             "打开收到的文件“{}”？小米互传将调用系统关联的应用，请确认来源可信。",
                                             received.name
                                         ),
                                         Request::OpenReceived(received.clone()),
-                                    ));
+                                    );
                                     cx.notify();
                                 },
                             ))),
@@ -772,10 +885,10 @@ impl Panel {
                         heading =
                             heading.child(button("取消").id(("cancel-transfer", i)).on_click(
                                 cx.listener(move |p, _, _, cx| {
-                                    p.selection.share_confirm = Some((
+                                    p.selection.confirm_share(
                                         format!("取消此传输？{}", task.label),
                                         Request::Cancel(task.clone()),
-                                    ));
+                                    );
                                     cx.notify();
                                 }),
                             ));
