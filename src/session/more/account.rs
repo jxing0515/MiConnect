@@ -256,16 +256,29 @@ fn matches_pin(value: &Value, id: &str) -> bool {
         .filter_map(|key| string(&value[*key]))
         .any(|value| value.eq_ignore_ascii_case(id))
 }
-pub(super) async fn read_pins(owner: u32, tx: &watch::Sender<Cache>) {
-    if let Ok(data) = rpc(
+pub(super) fn pin_list(data: &Value) -> Option<(String, &[Value])> {
+    let current = string(&data["currentAccountId"])?;
+    let mut accounts = data["accounts"]
+        .as_array()?
+        .iter()
+        .filter(|a| string(&a["accountId"]).as_ref() == Some(&current));
+    let devices = accounts.next()?["devices"].as_array()?;
+    if accounts.next().is_some() || devices.len() > 50 || devices.iter().any(|d| id(d).is_none()) {
+        return None;
+    }
+    Some((current, devices))
+}
+
+pub(super) async fn read_pins(owner: u32, tx: &watch::Sender<Cache>) -> Result<String> {
+    let data = rpc(
         Some(owner),
         "smartshare.devicepin.getPinnedDevices",
         json!({}),
     )
-    .await
-    {
-        tx.send_if_modified(|c| c.more.apply_pins(&data));
-    }
+    .await?;
+    let (account, _) = pin_list(&data).context("无法核对置顶列表，请刷新重试")?;
+    tx.send_if_modified(|c| c.more.apply_pins(&data));
+    Ok(account)
 }
 pub(super) async fn set_pinned(
     owner: Option<u32>,
@@ -274,32 +287,51 @@ pub(super) async fn set_pinned(
     pinned: bool,
 ) -> Result<()> {
     let owner = require_owner(owner)?;
-    let known = {
+    let previous = tx.borrow().more.pin_account.clone();
+    let account = read_pins(owner, tx).await?;
+    ensure!(
+        previous.is_none_or(|old| old == account),
+        "账号已变化，请重新选择"
+    );
+    {
         let c = tx.borrow();
-        c.more.pinned.iter().any(|item| matches_pin(item, &id))
-            || c.catalog
-                .as_ref()
-                .is_some_and(|snapshot| snapshot.devices.iter().any(|item| matches_pin(item, &id)))
-            || c.connections
-                .as_ref()
-                .is_some_and(|snapshot| snapshot.devices.iter().any(|item| matches_pin(item, &id)))
-    };
-    ensure!(known, "设备已变化，请刷新");
-    let data = rpc(
+        let view = View::from_cache(&c, true, false);
+        let mut rows = view
+            .devices
+            .iter()
+            .filter(|d| d.pin_id.eq_ignore_ascii_case(&id));
+        let row = rows.next().context("设备已变化，请刷新")?;
+        ensure!(
+            !id.is_empty()
+                && rows.next().is_none()
+                && c.more.pinned.iter().filter(|d| matches_pin(d, &id)).count()
+                    == usize::from(row.pinned),
+            "设备标识冲突，请刷新"
+        );
+        if row.pinned == pinned {
+            drop(c);
+            note(tx, "置顶状态已是最新");
+            return Ok(());
+        }
+    }
+    rpc(
         Some(owner),
         "smartshare.devicepin.setDevicePinned",
         json!({"deviceId":id,"pinned":pinned}),
     )
     .await?;
-    tx.send_if_modified(|c| c.more.apply_pins(&data));
-    read_pins(owner, tx).await;
-    let present = tx
+    ensure!(
+        read_pins(owner, tx).await? == account,
+        "账号已变化，请重新核对置顶状态"
+    );
+    let matches = tx
         .borrow()
         .more
         .pinned
         .iter()
-        .any(|item| matches_pin(item, &id));
-    ensure!(present == pinned, "置顶状态未确认");
+        .filter(|item| matches_pin(item, &id))
+        .count();
+    ensure!(matches == usize::from(pinned), "置顶状态未确认");
     note(
         tx,
         if pinned {
@@ -338,6 +370,69 @@ mod tests {
         assert!(!more.apply_pins(&data));
         assert!(!more.apply_pins(&json!({"currentAccountId":"a2"})));
     }
+    #[tokio::test]
+    async fn pinned_devices_skip_repeat_writes_and_reject_incomplete_readback() {
+        let mut c = Cache::default();
+        c.update(
+            LIST,
+            &json!({"devicesAreCached":false,"devices":[{"deviceId":"P"}]}),
+            0,
+        )
+        .unwrap();
+        let tx = watch::channel(c).0;
+        let get = "smartshare.devicepin.getPinnedDevices";
+        let set = "smartshare.devicepin.setDevicePinned";
+        let pins = json!({"currentAccountId":"a","accounts":[{"accountId":"a","devices":[{"deviceId":"P"}]}]});
+        REPLIES.with_borrow_mut(|r| {
+            r.insert(get.into(), pins.clone());
+        });
+        SENT.with_borrow_mut(Vec::clear);
+        set_pinned(Some(7), &tx, "P".into(), true).await.unwrap();
+        assert!(SENT.with_borrow(|s| s.iter().all(|(m, _)| m != set)));
+        REPLIES.with_borrow_mut(|r| {
+            r.insert(
+                get.into(),
+                json!({"currentAccountId":"a","accounts":[{"accountId":"a"}]}),
+            );
+        });
+        assert!(set_pinned(Some(7), &tx, "P".into(), false).await.is_err());
+        assert_eq!(tx.borrow().more.pinned.len(), 1);
+        assert!(SENT.with_borrow(|s| s.iter().all(|(m, _)| m != set)));
+        REPLIES.with_borrow_mut(|r| {
+            r.insert(
+                get.into(),
+                json!({"currentAccountId":"b","accounts":[{"accountId":"b","devices":[]}]}),
+            );
+        });
+        assert!(set_pinned(Some(7), &tx, "P".into(), true).await.is_err());
+        assert!(tx.borrow().more.pinned.is_empty());
+        assert!(SENT.with_borrow(|s| s.iter().all(|(m, _)| m != set)));
+        REPLIES.with_borrow_mut(|r| {
+            r.insert(get.into(), pins);
+        });
+        read_pins(7, &tx).await.unwrap();
+        handle(Some(7), &tx, MoreRequest::PinDevice("P".into(), false)).await;
+        assert!(!tx.borrow().more.pin_busy);
+        assert!(tx.borrow().more.note.contains("置顶状态未确认"));
+        assert_eq!(
+            SENT.with_borrow(|s| s.iter().filter(|(m, _)| m == set).count()),
+            1
+        );
+        tx.send_modify(|c| {
+            c.update(
+                CHANGED,
+                &json!({"devices":[{"deviceId":"P"},{"deviceId":"p"}]}),
+                0,
+            )
+            .unwrap();
+        });
+        assert!(set_pinned(Some(7), &tx, "P".into(), false).await.is_err());
+        assert_eq!(
+            SENT.with_borrow(|s| s.iter().filter(|(m, _)| m == set).count()),
+            1
+        );
+    }
+
     #[tokio::test]
     async fn login_does_not_block_worker_and_releases_busy() {
         let (tx, _) = watch::channel(Cache::default());

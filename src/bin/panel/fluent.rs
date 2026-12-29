@@ -260,6 +260,9 @@ impl Panel {
                 .flex_col()
                 .gap_2();
             list = list.child(note("置顶的设备会优先显示在托盘面板中。"));
+            if self.view.more.pin_busy {
+                list = list.child(note("正在核对置顶状态…"));
+            }
             if !self.view.more.note.is_empty() {
                 list = list.child(note(self.view.more.note.clone()));
             }
@@ -305,18 +308,27 @@ impl Panel {
                                 )
                                 .child(note(format!("{} · {}", d.kind, tray::device_hint(d)))),
                         )
-                        .when(self.view.listening && !id.is_empty(), |row| {
-                            row.child(
-                                button(if pinned { "取消置顶" } else { "置顶" })
-                                    .id(("pin", i))
-                                    .on_click(cx.listener(move |p, _, _, cx| {
-                                        p.apply_setting(
-                                            MoreRequest::PinDevice(id.clone(), !pinned),
-                                            cx,
-                                        );
-                                    })),
-                            )
-                        }),
+                        .when(
+                            self.view.listening && !self.view.more.pin_busy && !id.is_empty(),
+                            |row| {
+                                row.child(
+                                    button(if pinned { "取消置顶" } else { "置顶" })
+                                        .id(("pin", i))
+                                        .on_click(cx.listener(move |p, _, _, cx| {
+                                            if !p.view.listening || p.view.more.pin_busy {
+                                                return;
+                                            }
+                                            if p.apply_setting(
+                                                MoreRequest::PinDevice(id.clone(), !pinned),
+                                                cx,
+                                            ) {
+                                                p.view.more.pin_busy = true;
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                            },
+                        ),
                 );
             }
             div().flex().flex_col().flex_1().min_h(px(0.)).child(list)

@@ -80,33 +80,21 @@ pub struct MoreState {
     pub earphones: earphone::EarphoneState,
     pub account: Account,
     pub pinned: Vec<Value>,
+    pin_account: Option<String>,
+    pub pin_busy: bool,
     pub note: String,
 }
 
 impl MoreState {
     pub(super) fn apply_pins(&mut self, data: &Value) -> bool {
-        let Some(accounts) = data["accounts"].as_array() else {
+        let Some((current, devices)) = account::pin_list(data) else {
             return false;
         };
-        let current = string(&data["currentAccountId"]);
-        let devices: Vec<Value> = current
-            .as_deref()
-            .and_then(|current| {
-                accounts
-                    .iter()
-                    .find(|account| string(&account["accountId"]).as_deref() == Some(current))
-            })
-            .and_then(|account| account["devices"].as_array())
-            .into_iter()
-            .flatten()
-            .filter(|device| device.is_object())
-            .take(50)
-            .cloned()
-            .collect();
-        if self.pinned == devices {
+        if self.pin_account.as_ref() == Some(&current) && self.pinned == devices {
             false
         } else {
-            self.pinned = devices;
+            self.pin_account = Some(current);
+            self.pinned = devices.to_vec();
             true
         }
     }
@@ -268,7 +256,7 @@ pub(super) async fn initialize(owner: u32, tx: &watch::Sender<Cache>) {
     }
     continuity::restore_pending(Some(owner), tx).await;
     settings::read_radio(Some(owner), tx).await;
-    account::read_pins(owner, tx).await;
+    let _ = account::read_pins(owner, tx).await;
 }
 pub(super) fn shutdown_account() {
     account::shutdown();
@@ -328,6 +316,7 @@ async fn handle(owner: Option<u32>, tx: &watch::Sender<Cache>, request: MoreRequ
     tx.send_modify(|c| {
         c.more.note.clear();
         match &request {
+            MoreRequest::PinDevice(..) => c.more.pin_busy = true,
             MoreRequest::Toggle(t, enabled) => {
                 c.more.settings.pending_toggle = Some(Toggle {
                     kind: t.kind.clone(),
@@ -417,7 +406,11 @@ async fn handle(owner: Option<u32>, tx: &watch::Sender<Cache>, request: MoreRequ
             settings::reset_shortcuts(owner, tx, clipboard).await
         }
         MoreRequest::PowerSave(enabled) => settings::set_power_save(owner, tx, enabled).await,
-        MoreRequest::PinDevice(id, pinned) => account::set_pinned(owner, tx, id, pinned).await,
+        MoreRequest::PinDevice(id, pinned) => {
+            let result = account::set_pinned(owner, tx, id, pinned).await;
+            tx.send_modify(|c| c.more.pin_busy = false);
+            result
+        }
     };
     if writing {
         tx.send_modify(|c| {
