@@ -189,6 +189,7 @@ struct Cache {
     revision: u64,
     catalog_revision: u64,
     failed_catalog_revision: Option<u64>,
+    completed_refresh: Option<Instant>,
 }
 #[derive(Clone)]
 struct Snapshot {
@@ -580,6 +581,7 @@ async fn watch_host(
         tokio::pin!(deadline);
         let mut batteries=tokio::task::JoinSet::new();
         let mut refreshes = tokio::task::JoinSet::new();
+        let mut refresh_request = None;
         let mut hardware_jobs=tokio::task::JoinSet::new();
         let mut link_jobs=tokio::task::JoinSet::new();
         let mut jobs=tokio::task::JoinSet::new();
@@ -609,7 +611,9 @@ async fn watch_host(
                     }
                     if let Some(Action::Tool(request))=cmd{ensure!(queue.send(request).is_ok(),"tool worker stopped");continue}
                     if let Some(Action::More(request))=cmd{ensure!(more_queue.send(request).is_ok(),"more worker stopped");continue}
-                    if !matches!(cmd,Some(Action::Refresh)) {break}
+                    let Some(Action::Refresh(request)) = cmd else {break};
+                    // A startup retry already in flight can satisfy the same request.
+                    refresh_request = Some(request);
                     if refreshes.is_empty() {
                         let base=rx.borrow().catalog_revision;
                         let sender=tx.clone();
@@ -623,6 +627,9 @@ async fn watch_host(
                 Some(_)=hardware_jobs.join_next()=>{},
                 Some(_)=link_jobs.join_next()=>{},
                 Some(result)=refreshes.join_next()=>{
+                    if let Some(request) = refresh_request.take() {
+                        tx.send_modify(|c| c.completed_refresh = Some(request));
+                    }
                     if let Some(ui)=ui {
                         ui.publish(&rx.borrow_and_update(),true,result.is_err());
                     }

@@ -909,7 +909,9 @@ impl Panel {
                 )
                 .child(div().flex_1().child(title(name)));
         }
-        if devices {
+        if devices && self.busy && !home {
+            header = header.child(note("刷新中…"));
+        } else if devices && !self.busy {
             header = header.child(tool("\u{e72c}").id("refresh").on_click(cx.listener(
                 |p, _, _, _| {
                     let _ = p.tx.try_send(Msg::Refresh);

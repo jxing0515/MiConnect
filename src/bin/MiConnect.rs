@@ -28,6 +28,7 @@ enum Msg {
     Close,
     Blur,
     SyncDevices,
+    RefreshDevices,
     Refresh,
     State(View),
     SendFiles(Vec<PathBuf>),
@@ -672,7 +673,7 @@ fn main() {
                                             selection: Default::default(),
                                             cmd: actions,
                                             tx: events,
-                                            busy: false,
+                                            busy,
                                         };
                                         panel.settings_page(panel::SettingsPage::Features, cx);
                                         panel.selection.feature_tab = features.unwrap_or_default();
@@ -785,6 +786,7 @@ fn main() {
                                 let _ = tx.try_send(Msg::Toggle(Instant::now()));
                             }
                             let restored = !view.listening && v.listening;
+                            busy = refresh_pending(busy, last_sync, view.listening, &v);
                             if restored {
                                 let _ = cmd.try_send(Action::Control(session::Control::Read));
                             }
@@ -795,6 +797,7 @@ fn main() {
                                         p.disconnect();
                                     }
                                     let restored = !p.view.listening && view.listening;
+                                    p.busy = busy;
                                     p.view = view.clone();
                                     if restored && let Some(page) = p.settings {
                                         p.settings_page(page, cx);
@@ -859,7 +862,6 @@ fn main() {
                                     let _ = close.try_send(Msg::BannerClose(version));
                                 });
                             }
-                            busy = false;
                             if let Some(w) = panel {
                                 let _ = w.update(cx, |p, _, cx| {
                                     if p.view.listening && !view.listening {
@@ -888,33 +890,29 @@ fn main() {
                                             _ => {}
                                         }
                                     }
-                                    p.busy = false;
+                                    p.busy = busy;
                                     cx.notify();
                                 });
                             }
                         }
-                        Msg::SyncDevices => {
+                        Msg::SyncDevices | Msg::RefreshDevices | Msg::Refresh => {
                             let now = Instant::now();
-                            if !busy
-                                && sync_due(last_sync, now, &view)
-                                && cmd.try_send(Action::Refresh).is_ok()
+                            let automatic = matches!(msg, Msg::SyncDevices);
+                            match request_refresh(&cmd, busy, &mut last_sync, automatic, now, &view)
                             {
-                                last_sync = Some(now);
+                                Ok(false) => continue,
+                                Ok(true) => busy = true,
+                                Err(()) => view.failed = true,
                             }
-                        }
-                        Msg::Refresh => {
-                            if !busy && cmd.try_send(Action::Refresh).is_ok() {
-                                last_sync = Some(Instant::now());
-                                if view.listening {
-                                    let _ = cmd.try_send(Action::Control(session::Control::Read));
-                                }
-                                busy = true;
-                                if let Some(w) = panel {
-                                    let _ = w.update(cx, |p, _, cx| {
-                                        p.busy = true;
-                                        cx.notify();
-                                    });
-                                }
+                            if busy && matches!(msg, Msg::Refresh) && view.listening {
+                                let _ = cmd.try_send(Action::Control(session::Control::Read));
+                            }
+                            for w in [panel, settings].into_iter().flatten() {
+                                let _ = w.update(cx, |p, _, cx| {
+                                    p.busy = busy;
+                                    p.view.failed = view.failed;
+                                    cx.notify();
+                                });
                             }
                         }
                         Msg::Frame(t) => {
@@ -1093,6 +1091,27 @@ fn main() {
     }
 }
 
+fn refresh_pending(busy: bool, last: Option<Instant>, was_listening: bool, view: &View) -> bool {
+    busy && last != view.completed_refresh
+        && (view.listening || (!was_listening && (view.updated.is_some() || view.failed)))
+}
+
+fn request_refresh(
+    cmd: &Sender<Action>,
+    busy: bool,
+    last: &mut Option<Instant>,
+    automatic: bool,
+    now: Instant,
+    view: &View,
+) -> Result<bool, ()> {
+    if busy || !sync_due(if automatic { *last } else { None }, now, view) {
+        return Ok(false);
+    }
+    cmd.try_send(Action::Refresh(now)).map_err(|_| ())?;
+    *last = Some(now);
+    Ok(true)
+}
+
 fn sync_due(last: Option<Instant>, now: Instant, view: &View) -> bool {
     // Initial connection already requests a snapshot. A failed session needs a retry.
     (view.listening || view.failed || view.updated.is_some())
@@ -1102,6 +1121,51 @@ fn sync_due(last: Option<Instant>, now: Instant, view: &View) -> bool {
 #[cfg(test)]
 mod sync_tests {
     use super::*;
+
+    #[test]
+    fn unrelated_updates_cannot_finish_device_refresh() {
+        let now = Instant::now();
+        let mut view = View {
+            listening: true,
+            updated: Some(now),
+            ..Default::default()
+        };
+        view.stopped = 1;
+        let (cmd, rx) = async_channel::unbounded();
+        let mut last = None;
+        let busy = request_refresh(&cmd, false, &mut last, true, now, &view).unwrap();
+        assert!(busy && refresh_pending(busy, last, true, &view));
+        assert_eq!(
+            request_refresh(&cmd, busy, &mut last, false, now, &view),
+            Ok(false)
+        );
+        assert!(matches!(rx.try_recv(), Ok(Action::Refresh(at)) if at == now));
+        assert!(rx.is_empty());
+        view.failed = true;
+        assert!(refresh_pending(true, last, true, &view));
+        view.completed_refresh = Some(now - Duration::from_secs(1));
+        assert!(refresh_pending(true, last, true, &view));
+        view.completed_refresh = Some(now);
+        assert!(!refresh_pending(true, last, true, &view));
+        view.listening = false;
+        view.completed_refresh = None;
+        assert!(refresh_pending(true, last, false, &view));
+        assert!(!refresh_pending(true, last, true, &view));
+        assert!(!refresh_pending(true, last, false, &View::default()));
+        rx.close();
+        assert_eq!(
+            request_refresh(
+                &cmd,
+                false,
+                &mut last,
+                false,
+                now + Duration::from_secs(1),
+                &view
+            ),
+            Err(())
+        );
+        assert_eq!(last, Some(now));
+    }
 
     #[test]
     fn opening_with_live_cache_refreshes_but_rapid_navigation_coalesces() {

@@ -7,7 +7,7 @@ pub enum Action {
     Tool(Request),
     Control(Control),
     More(MoreRequest),
-    Refresh,
+    Refresh(Instant),
     Exit,
 }
 
@@ -31,6 +31,7 @@ pub struct View {
     pub listening: bool,
     pub cached: Option<bool>,
     pub updated: Option<Instant>,
+    pub completed_refresh: Option<Instant>,
     pub failed: bool,
     pub stopped: usize,
     pub services: ServiceReport,
@@ -129,6 +130,7 @@ impl View {
             listening,
             cached: c.catalog.as_ref().and_then(|s| s.cached),
             updated: c.catalog.as_ref().map(|s| s.updated),
+            completed_refresh: c.completed_refresh,
             failed: failed || c.failed_catalog_revision == Some(c.catalog_revision),
         }
     }
@@ -238,7 +240,7 @@ pub fn backend(
                             _=async{if let Some(at)=retry{tokio::time::sleep_until(at).await}else{std::future::pending::<()>().await}}=>break,
                         };
                         match command {
-                            Some(Action::Refresh) => {retries=0;break},
+                            Some(Action::Refresh(_)) => {retries=0;break},
                             Some(Action::Control(_) | Action::Tool(_) | Action::More(_)) => {
                                 ui.publish(&failed, false, true)
                             }
@@ -255,13 +257,14 @@ pub fn backend(
             let mut more_jobs = tokio::task::JoinSet::new();
             more_jobs.spawn(more::monitor_headsets(tx.clone()));
             let more_queue = more::worker(None, tx.clone(), &mut more_jobs);
-            let mut action = Action::Refresh;
+            let mut action = Action::Refresh(Instant::now());
             loop {
                 match action {
                     Action::Exit => break,
-                    Action::Refresh => {
+                    Action::Refresh(request) => {
                         let base = tx.borrow().catalog_revision;
                         let _ = refresh(None, &tx, base).await;
+                        tx.send_modify(|c| c.completed_refresh = Some(request));
                     }
                     Action::Control(request) => {
                         controls::dispatch(None, &tx, request, &mut hw, &mut links)

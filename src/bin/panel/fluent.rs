@@ -199,11 +199,24 @@ impl Panel {
             cx.notify();
             return;
         }
-        let action = match page {
-            Devices => Action::Refresh,
-            _ => Action::More(self.page_request(self.selection.more_section)),
+        let failed = match page {
+            Devices => {
+                !self.busy
+                    && self
+                        .tx
+                        .try_send(if entering {
+                            Msg::SyncDevices
+                        } else {
+                            Msg::RefreshDevices
+                        })
+                        .is_err()
+            }
+            _ => self
+                .cmd
+                .try_send(Action::More(self.page_request(self.selection.more_section)))
+                .is_err(),
         };
-        if self.cmd.try_send(action).is_err() {
+        if failed {
             self.view.more.note = "未能加载最新设置，请重新连接后刷新。".into();
         }
         cx.notify();
@@ -268,7 +281,7 @@ impl Panel {
             }
             if let Some(message) = device_notice(
                 &self.view,
-                false,
+                self.busy,
                 self.view.devices.is_empty(),
                 "暂无可管理的设备",
             ) {
@@ -355,7 +368,7 @@ impl Panel {
                                 .text_size(px(24.))
                                 .child(heading),
                         )
-                        .when(page == Devices, |h| {
+                        .when(page == Devices && !self.busy, |h| {
                             h.child(
                                 button("刷新").id("refresh-devices").on_click(
                                     cx.listener(|p, _, _, cx| p.settings_page(Devices, cx)),
