@@ -302,15 +302,18 @@ impl Setup {
                     (s.state, s.notes, s.cached) = snapshot;
                 }
                 if task == Task::Download && s.download_ticket.take().is_none() {
-                    s.message = if result.is_ok() {
-                        if s.package.is_none() {
-                            s.rejected = false;
+                    s.message = match result {
+                        Ok(_) if s.cached.is_some() => {
+                            if s.package.is_none() { s.rejected = false; }
+                            "已取消后续操作。下载已完成，安装包已缓存。".into()
                         }
-                        "已取消后续操作。下载已完成，安装包已缓存。"
-                    } else {
-                        "已取消下载，未继续安装或修复。"
-                    }
-                    .into();
+                        Ok(_) => "已取消后续操作。下载结束后未找到缓存，请重新检查。".into(),
+                        Err(e) if deploy::cancelled(&e) => "已取消下载，未继续安装或修复。".into(),
+                        Err(e) => {
+                            s.failed = true;
+                            format!("未继续安装或修复。下载期间发生错误：{e:#}")
+                        }
+                    };
                     cx.notify();
                     return;
                 }

@@ -380,6 +380,9 @@ try {
   $stream=[IO.StreamReader]::new([Console]::OpenStandardInput(),[Text.Encoding]::UTF8)
   $maintenance=[ScriptBlock]::Create($stream.ReadToEnd())
   & $maintenance -Action $env:XC_TASK -Package $env:XC_PACKAGE -Account:($env:XC_ACCOUNT -eq '1') -MaintenancePids ([int[]]($env:XC_PIDS -split ',')) -Extractor $env:XC_EXTRACTOR -Confirm:$false
+} catch [OperationCanceledException] {
+  if ($env:XC_TASK -eq 'Download') {exit 1223}
+  [Console]::Error.WriteLine($_.Exception.Message); exit 1
 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
 "#;
 fn download_status(line: &str) -> Option<String> {
@@ -468,6 +471,9 @@ fn execute(
         child.wait_with_output()?
     };
     let msg = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if task == Task::Download && output.status.code() == Some(1223) {
+        return Err(io::Error::from_raw_os_error(1223).into());
+    }
     if !output.status.success() {
         bail!(
             "{}失败\n{}\n{}",
@@ -758,6 +764,27 @@ mod tests {
         assert!(download_status("已缓存").is_none());
         assert!(download_status("XC_VERIFY").unwrap().contains("校验"));
     }
+    #[test]
+    fn download_wrapper_distinguishes_cancel_from_verification_failure() -> Result<()> {
+        for (stub, expected) in [
+            ("throw [OperationCanceledException]::new('cancel')", 1223),
+            ("throw 'bad signature'", 1),
+        ] {
+            let mut child =
+                Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+                    .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", RUN])
+                    .env("XC_TASK", "Download")
+                    .env("XC_PIDS", "1,2")
+                    .stdin(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()?;
+            child.stdin.take().unwrap().write_all(stub.as_bytes())?;
+            let output = child.wait_with_output()?;
+            assert_eq!(output.status.code(), Some(expected), "{:?}", output);
+        }
+        Ok(())
+    }
+
     #[test]
     fn cancellation_does_not_hide_failures() {
         assert!(cancelled(

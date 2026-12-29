@@ -79,10 +79,14 @@ function Get-LocalPackage {
     if (!(Test-Path -LiteralPath $cache -PathType Leaf)) { throw "请先用普通权限运行 -Action Download 或指定 -Package 原厂安装包" }
     return $cache
 }
-function Publish-Package([string]$part,[string]$cache) {
+function Assert-DownloadActive([string]$ticket) {
+    if ($ticket -and ![IO.File]::Exists($ticket)) {throw [OperationCanceledException]::new('已取消下载')}
+}
+function Publish-Package([string]$part,[string]$cache,[string]$ticket) {
     Assert-PlainPath $part
     Assert-XiaomiSignature $part
     $null=Read-Container $part 'XiaomiPCManager' $version
+    Assert-DownloadActive $ticket
     Assert-PlainPath $cache
     if (Test-Path -LiteralPath $cache) {
         if (!(Test-Path -LiteralPath $cache -PathType Leaf)) {throw "缓存路径被目录占用，请选择本地包：$cache"}
@@ -93,30 +97,37 @@ function Publish-Package([string]$part,[string]$cache) {
         }
         $previous=$part+'.old'
         if (Test-Path -LiteralPath $previous) {throw '缓存备份路径已被占用，请重试'}
+        Assert-DownloadActive $ticket
         [IO.File]::Replace($part,$cache,$previous)
         Write-Output "旧缓存已保留：$previous"
-    } else { [IO.File]::Move($part,$cache) }
+    } else {
+        Assert-DownloadActive $ticket
+        [IO.File]::Move($part,$cache)
+    }
     Write-Output "已缓存经验证的原厂安装包 $cache"
 }
 function Copy-Download($inputStream,$output,[long]$total,[string]$ticket) {
+    Assert-DownloadActive $ticket
     $buf=New-Object byte[] 1048576
     $clock=[Diagnostics.Stopwatch]::StartNew()
     while (($n=$inputStream.Read($buf,0,$buf.Length)) -gt 0) {
         if ($output.Length+$n -gt 2GB) {throw '安装包超过限制'}
         $output.Write($buf,0,$n)
         if ($ticket -and ($output.Length -eq $n -or $clock.ElapsedMilliseconds -ge 250)) {
-            if (![IO.File]::Exists($ticket)) {throw '已取消下载'}
+            Assert-DownloadActive $ticket
             [Console]::WriteLine("XC_BYTES $($output.Length) $total")
             $clock.Restart()
         }
     }
     if ($total -ge 0 -and $output.Length -ne $total) {throw '下载不完整，请重新下载原厂包。'}
     if ($ticket) {
-        if (![IO.File]::Exists($ticket)) {throw '已取消下载'}
+        Assert-DownloadActive $ticket
         [Console]::WriteLine('XC_VERIFY')
     }
 }
 function Save-Package {
+    $ticket=$env:XC_DOWNLOAD_TICKET
+    Assert-DownloadActive $ticket
     $dir=Split-Path -Parent $cache
     Assert-PlainPath $dir
     [void][IO.Directory]::CreateDirectory($dir)
@@ -125,15 +136,16 @@ function Save-Package {
     $request.AllowAutoRedirect=$false
     $request.Timeout=30000
     $request.ReadWriteTimeout=30000
+    Assert-DownloadActive $ticket
     $response=$request.GetResponse()
     try {
         if ([int]$response.StatusCode -ne 200 -or $response.ContentLength -gt 2GB) {throw '下载响应异常'}
         $inputStream=$response.GetResponseStream()
         $output=[IO.File]::Open($part,'CreateNew','Write','None')
         try {
-            Copy-Download $inputStream $output $response.ContentLength $env:XC_DOWNLOAD_TICKET
+            Copy-Download $inputStream $output $response.ContentLength $ticket
         } finally { $output.Dispose(); $inputStream.Dispose() }
-        Publish-Package $part $cache
+        Publish-Package $part $cache $ticket
     } finally {
         $response.Dispose()
         if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part }
@@ -523,6 +535,7 @@ function Test-PayloadTransaction {
             $dest=[IO.MemoryStream]::new()
             try {
                 try {Copy-Download $stream $dest 3 $part;throw 'cancel ignored'} catch {if ($_.Exception.Message -ne '已取消下载') {throw}}
+                Assert-Mock ($stream.Position -eq 0 -and $dest.Length -eq 0) 'cancelled transfer read data'
                 try {Copy-Download $stream $dest 4 '';throw 'truncation ignored'} catch {if ($_.Exception.Message -notlike '下载不完整*') {throw}}
                 $stream.Position=0
                 $dest.SetLength(0)
@@ -538,6 +551,8 @@ function Test-PayloadTransaction {
                 Assert-Mock ([IO.File]::ReadAllText($cache) -eq 'broken') 'failed download changed cache'
             }
             [IO.File]::WriteAllText($part,'verified')
+            try {Publish-Package $part $cache ($part+'.cancelled');throw 'late cancellation ignored'} catch [OperationCanceledException] {}
+            Assert-Mock ([IO.File]::ReadAllText($cache) -eq 'broken' -and [IO.File]::Exists($part)) 'cancelled download changed cache'
             $null=Publish-Package $part $cache
             Assert-Mock ([IO.File]::ReadAllText($cache) -eq 'verified' -and [IO.File]::ReadAllText($part+'.old') -eq 'broken') 'cache recovery failed'
             [IO.File]::WriteAllText($part,'verified')
