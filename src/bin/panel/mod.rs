@@ -528,6 +528,8 @@ impl Panel {
             }));
         if receiver && t.receiver_loading {
             header = header.child(note("正在刷新接收设置…"));
+        } else if !share && t.clip_loading() {
+            header = header.child(note("刷新中…"));
         } else {
             header = header.child(button("刷新").id("refresh-tool").on_click(cx.listener(
                 move |p, _, _, cx| {
@@ -1102,23 +1104,16 @@ impl Panel {
             );
         } else {
             if t.clips.is_empty() {
-                list = list.child(
-                    fluent::card(self.dark).p_4().child(fluent::identity(
-                        "\u{e77f}",
-                        if t.clip_open {
-                            "暂无可显示的记录"
-                        } else {
-                            "跨设备剪贴板"
-                        }
-                        .into(),
-                        t.clip_note.clone(),
-                        self.dark,
-                    )),
-                );
+                list = list.child(fluent::card(self.dark).p_4().child(fluent::identity(
+                    "\u{e77f}",
+                    t.clip_heading().into(),
+                    t.clip_note.clone(),
+                    self.dark,
+                )));
             } else if !t.clip_note.is_empty() {
                 list = list.child(note(t.clip_note.clone()).flex_none());
             }
-            if self.view.listening && !t.clip_open {
+            if self.view.listening && !t.clip_open && !t.clip_loading() {
                 list = list.child(button("打开互联功能设置").id("clip-settings").on_click(
                     cx.listener(|p, _, _, _| {
                         let _ = p.tx.try_send(Msg::Features(Panel::toggle_group(

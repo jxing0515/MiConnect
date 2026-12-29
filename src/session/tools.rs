@@ -285,6 +285,18 @@ impl Incoming {
         args
     }
 }
+#[derive(Clone, Copy, Default, PartialEq)]
+enum ClipLoad {
+    #[default]
+    Idle,
+    Checking,
+    Dirty,
+    Waiting(Instant),
+    Empty,
+    Timeout,
+    Failed,
+}
+
 #[derive(Clone, Default)]
 pub struct Tools {
     pub incoming: Vec<Incoming>,
@@ -310,8 +322,7 @@ pub struct Tools {
     pub(super) dirty: bool,
     near_revision: u64,
     discovery_retry: Option<(Instant, u8)>,
-    pub(super) clipboard_dirty: bool,
-    pending: Option<Instant>,
+    clip_load: ClipLoad,
     seen_requests: Vec<Incoming>,
     incoming_revision: u64,
     cancelling: std::collections::HashMap<TransferId, Instant>,
@@ -584,11 +595,26 @@ impl Tools {
         !item.expired() && self.incoming.contains(item)
     }
 
+    pub fn clip_loading(&self) -> bool {
+        matches!(
+            self.clip_load,
+            ClipLoad::Checking | ClipLoad::Dirty | ClipLoad::Waiting(_)
+        )
+    }
+
+    pub fn clip_heading(&self) -> &'static str {
+        match self.clip_load {
+            ClipLoad::Checking => "正在检查剪贴板同步",
+            ClipLoad::Dirty | ClipLoad::Waiting(_) => "正在读取跨设备记录",
+            ClipLoad::Empty => "暂无剪贴板记录",
+            ClipLoad::Timeout => "读取剪贴板超时",
+            ClipLoad::Failed => "无法读取剪贴板",
+            ClipLoad::Idle => "跨设备剪贴板",
+        }
+    }
+
     pub fn can_use_clip(&self, clip: &Clip) -> bool {
-        self.clip_open
-            && !self.clipboard_dirty
-            && self.pending.is_none()
-            && self.clips.contains(clip)
+        self.clip_open && !self.clip_loading() && self.clips.contains(clip)
     }
 
     pub fn transfers_busy(&self) -> bool {
@@ -903,19 +929,25 @@ impl Tools {
         if m == CLIP && p["event_type"] == "data_sync_notify" {
             self.clips.clear();
             self.clip_note = "正在更新…".into();
-            self.clipboard_dirty = true;
+            self.clip_load = ClipLoad::Dirty;
             return true;
         }
         if m == "smartshare.relayBox.event.clipboardSync.thumbnailDataList" {
-            if self.clipboard_dirty {
+            if matches!(self.clip_load, ClipLoad::Dirty | ClipLoad::Checking) {
                 return false;
             }
             self.clips = clips(p);
-            self.pending = None;
-            self.clip_note = if self.clips.is_empty() {
-                "暂无剪贴板记录"
+            self.clip_load = if !self.clips.is_empty() {
+                ClipLoad::Idle
+            } else if p["list"].as_array().is_some_and(Vec::is_empty) {
+                ClipLoad::Empty
             } else {
-                "点击一条记录复制到本机"
+                ClipLoad::Failed
+            };
+            self.clip_note = match self.clip_load {
+                ClipLoad::Empty => "在其他设备上复制内容后，记录会显示在这里。",
+                ClipLoad::Failed => "未能识别返回的记录，请刷新重试。",
+                _ => "点击一条记录复制到本机",
             }
             .into();
             return true;
@@ -1291,15 +1323,16 @@ async fn request_list(pid: u32, tx: &watch::Sender<Cache>) {
     tx.send_modify(|c| {
         let t = &mut c.tools;
         t.clip_open = true;
-        t.clipboard_dirty = false;
         t.clips.clear();
-        t.pending = Some(Instant::now());
-        t.clip_note = "正在读取剪贴板…".into();
+        t.clip_load = ClipLoad::Waiting(Instant::now());
+        t.clip_note = "正在等待设备返回记录…".into();
     });
     if rpc(Some(pid), SHOW, json!({"open":true})).await.is_err() {
         tx.send_modify(|c| {
-            c.tools.pending = None;
-            c.tools.clip_note = "无法读取，请检查跨设备剪贴板开关".into()
+            if matches!(c.tools.clip_load, ClipLoad::Waiting(_)) {
+                c.tools.clip_load = ClipLoad::Failed;
+                c.tools.clip_note = "请检查跨设备剪贴板开关后刷新。".into();
+            }
         });
     }
 }
@@ -1310,8 +1343,7 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
             c.tools.clip_open = false;
             c.tools.clips.clear();
             c.tools.clip_note.clear();
-            c.tools.pending = None;
-            c.tools.clipboard_dirty = false;
+            c.tools.clip_load = ClipLoad::Idle;
         });
         if pid.is_some() {
             let _ = rpc(pid, SHOW, json!({"open":false})).await;
@@ -1593,9 +1625,15 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
             fetch_share(pid, tx, true).await;
         }
         Request::Clipboard => {
+            if tx.borrow().tools.clip_loading() {
+                return;
+            }
             tx.send_modify(|c| {
                 c.tools.share_open = false;
                 c.tools.dirty = false;
+                c.tools.clips.clear();
+                c.tools.clip_load = ClipLoad::Checking;
+                c.tools.clip_note.clear();
             });
             if let Some(pid) = pid {
                 let enabled = read_field(
@@ -1611,7 +1649,11 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
                             let t = &mut c.tools;
                             t.clips.clear();
                             t.clip_open = false;
-                            t.pending = None;
+                            t.clip_load = if other == Some(false) {
+                                ClipLoad::Idle
+                            } else {
+                                ClipLoad::Failed
+                            };
                             t.clip_note = if other == Some(false) {
                                 "请在设置的「互联功能」中开启剪贴板同步"
                             } else {
@@ -1622,7 +1664,10 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
                     }
                 }
             } else {
-                tx.send_modify(|c| c.tools.clip_note = "请退出其他前端后使用 --own 模式".into())
+                tx.send_modify(|c| {
+                    c.tools.clip_load = ClipLoad::Failed;
+                    c.tools.clip_note = "请退出其他前端后使用 --own 模式".into();
+                })
             }
         }
         Request::DeleteClip(ref clip) | Request::Copy(ref clip) => {
@@ -1891,9 +1936,8 @@ async fn tick(pid: Option<u32>, tx: &watch::Sender<Cache>) {
         (
             (t.share_open && t.dirty) || t.active_transfers || !t.cancelling.is_empty(),
             t.share_open && t.dirty,
-            t.clip_open && t.clipboard_dirty,
-            t.pending
-                .is_some_and(|t| t.elapsed() >= Duration::from_secs(10)),
+            t.clip_open && t.clip_load == ClipLoad::Dirty,
+            matches!(t.clip_load, ClipLoad::Waiting(start) if start.elapsed() >= Duration::from_secs(10)),
         )
     };
     if !(share || clip || expired || tx.borrow().tools.staged.iter().any(|a| !a.complete)) {
@@ -1901,9 +1945,9 @@ async fn tick(pid: Option<u32>, tx: &watch::Sender<Cache>) {
     }
     tx.send_modify(|c| {
         c.tools.dirty = false;
-        if expired {
-            c.tools.pending = None;
-            c.tools.clip_note = "等待超时，请刷新".into()
+        if expired && matches!(c.tools.clip_load, ClipLoad::Waiting(_)) {
+            c.tools.clip_load = ClipLoad::Timeout;
+            c.tools.clip_note = "请检查设备连接，点击刷新重试。".into()
         }
     });
     if share {
@@ -2547,6 +2591,34 @@ mod tests {
         handle(Some(7), &tx, Request::Share).await;
         assert!(tx.borrow().tools.incoming.is_empty());
     }
+    #[tokio::test]
+    async fn repeated_clip_refresh_preserves_deadline_and_timeout_allows_retry() {
+        let tx = context();
+        handle(Some(9), &tx, Request::Clipboard).await;
+        let started = Instant::now() - Duration::from_secs(11);
+        assert!(tx.borrow().tools.clip_loading());
+        tx.send_modify(|c| c.tools.clip_load = ClipLoad::Waiting(started));
+        handle(Some(9), &tx, Request::Clipboard).await;
+        assert_eq!(calls(SHOW).len(), 1);
+        tick(Some(9), &tx).await;
+        assert!(tx.borrow().tools.clip_heading().contains("超时"));
+        assert!(!tx.borrow().tools.clip_loading());
+        handle(Some(9), &tx, Request::Clipboard).await;
+        assert_eq!(calls(SHOW).len(), 2);
+        simulate(
+            &tx,
+            "smartshare.relayBox.event.clipboardSync.thumbnailDataList",
+            json!({"list":[]}),
+        );
+        assert!(tx.borrow().tools.clip_heading().contains("暂无"));
+        simulate(
+            &tx,
+            "smartshare.relayBox.event.clipboardSync.thumbnailDataList",
+            json!({}),
+        );
+        assert!(tx.borrow().tools.clip_heading().contains("无法读取"));
+    }
+
     #[tokio::test]
     async fn clipboard_late_snapshot_cannot_enable_copy_or_delete_during_sync() {
         let tx = context();
