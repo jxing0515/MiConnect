@@ -78,8 +78,6 @@ pub(super) fn handle(args: &[String]) -> bool {
                 .map(|dir| dir.join("XiaomiPCManager_6.0.2.47.exe"))
         })
         .filter(|p| p.is_file());
-    let launch = std::rc::Rc::new(std::cell::Cell::new(false));
-    let requested = launch.clone();
     gpui_platform::application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
@@ -98,7 +96,7 @@ pub(super) fn handle(args: &[String]) -> bool {
             let opening = cx.open_window(options, move |w, cx| {
                 w.set_window_title("MiConnect · 部署与维护");
                 let app = cx.new(|_| Setup {
-                    launch: requested,
+                    launching: false,
                     state,
                     package,
                     cached,
@@ -130,16 +128,11 @@ pub(super) fn handle(args: &[String]) -> bool {
             })
             .detach();
         });
-    if launch.get() {
-        if let Err(e) = managed::relaunch(None) {
-            managed::show_error(&format!("无法启动 MiConnect：{e}"));
-        }
-    }
     true
 }
 
 struct Setup {
-    launch: std::rc::Rc<std::cell::Cell<bool>>,
+    launching: bool,
     state: deploy::State,
     package: Option<PathBuf>,
     cached: Option<PathBuf>,
@@ -234,12 +227,10 @@ fn download_only_for_missing_deployment_source() {
     }
 }
 
-#[test]
-fn closing_during_download_revokes_ticket_but_waits_for_cleanup() -> Result<()> {
-    let ticket = tempfile::NamedTempFile::new()?;
-    let path = ticket.path().to_owned();
-    let mut setup = Setup {
-        launch: Default::default(),
+#[cfg(test)]
+fn mock_setup() -> Setup {
+    Setup {
+        launching: false,
         state: deploy::State {
             mode: Mode::Fresh,
             account: Account::Missing,
@@ -257,7 +248,28 @@ fn closing_during_download_revokes_ticket_but_waits_for_cleanup() -> Result<()> 
         close_after_download: false,
         failed: false,
         message: String::new(),
-    };
+    }
+}
+
+#[test]
+fn launch_failure_keeps_setup_open_for_retry() {
+    let mut setup = mock_setup();
+    assert!(!setup.try_launch(|| panic!()));
+    setup.state.ready = true;
+    setup.busy = Some(Task::Repair);
+    assert!(!setup.try_launch(|| panic!()));
+    setup.busy = None;
+    assert!(!setup.try_launch(|| anyhow::bail!("模拟启动失败")));
+    assert!(setup.failed && setup.message.contains("模拟启动失败"));
+    assert!(setup.try_launch(|| Ok(())));
+    assert!(!setup.try_launch(|| panic!()));
+}
+
+#[test]
+fn closing_during_download_revokes_ticket_but_waits_for_cleanup() -> Result<()> {
+    let ticket = tempfile::NamedTempFile::new()?;
+    let path = ticket.path().to_owned();
+    let mut setup = mock_setup();
     assert!(setup.request_close());
     for task in [
         Task::Install,
@@ -288,6 +300,20 @@ fn closing_during_download_revokes_ticket_but_waits_for_cleanup() -> Result<()> 
 }
 
 impl Setup {
+    fn try_launch(&mut self, start: impl FnOnce() -> Result<()>) -> bool {
+        if self.launching || self.busy.is_some() || !self.state.ready {
+            return false;
+        }
+        if let Err(error) = start() {
+            self.failed = true;
+            self.message =
+                format!("无法启动 MiConnect，可重新点击启动或检查运行时状态。\n{error:#}");
+            return false;
+        }
+        self.launching = true;
+        true
+    }
+
     fn request_close(&mut self) -> bool {
         if self.busy == Some(Task::Download) {
             self.close_after_download = true;
@@ -332,7 +358,7 @@ impl Setup {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy.is_some() {
+        if self.busy.is_some() || self.launching {
             return;
         }
         let ticket = if task == Task::Download {
@@ -695,11 +721,11 @@ impl Render for Setup {
                     .bg(rgb(0x0067c0))
                     .text_color(rgb(0xffffff))
                     .on_click(cx.listener(|s, _, _, cx| {
-                        if s.busy.is_some() {
-                            return;
+                        if s.try_launch(|| managed::relaunch(None)) {
+                            cx.quit();
+                        } else {
+                            cx.notify();
                         }
-                        s.launch.set(true);
-                        cx.quit();
                     })),
             );
         }
