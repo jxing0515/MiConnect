@@ -4,6 +4,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     os::windows::fs::{MetadataExt, OpenOptionsExt},
+    os::windows::io::AsRawHandle,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -12,7 +13,9 @@ use std::{
 };
 use tempfile::TempDir;
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FileDispositionInfo, GetFileInformationByHandle,
+    SetFileInformationByHandle,
 };
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
@@ -207,6 +210,39 @@ fn create(
     check_cancel(cancel)?;
     Ok(Prepared { directory, path })
 }
+fn identity(file: &File) -> std::io::Result<(u32, u32, u32)> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
+}
+
+fn delete_zip(path: &Path, original: &File) -> Result<()> {
+    let file = OpenOptions::new()
+        .access_mode(DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    ensure!(identity(&file)? == identity(original)?, "临时文件已被替换");
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
 pub(super) fn remove(path: &Path) -> Result<()> {
     let parent = path.parent().context("archive parent")?;
     let directory = parent
@@ -220,14 +256,81 @@ pub(super) fn remove(path: &Path) -> Result<()> {
         "不是本程序的临时打包文件"
     );
     checked_metadata(parent)?;
-    checked_metadata(path)?;
-    fs::remove_file(path)?;
+    let original = OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    ensure!(
+        original.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+        "临时文件不能是链接"
+    );
+    let busy = |e: &anyhow::Error| {
+        e.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.raw_os_error() == Some(32))
+    };
+    if let Err(error) = delete_zip(path, &original) {
+        if !busy(&error) {
+            return Err(error);
+        }
+        let path = path.to_owned();
+        tokio::runtime::Handle::try_current()?.spawn(async move {
+            for delay in [100, 300, 1000, 3000, 5000] {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                let parent = path.parent().unwrap();
+                if checked_metadata(parent).is_err() {
+                    return;
+                }
+                match delete_zip(&path, &original) {
+                    Err(e) if busy(&e) => continue,
+                    Err(_) => return,
+                    Ok(()) => {
+                        drop(original);
+                        let _ = fs::remove_dir(parent);
+                        return;
+                    }
+                }
+            }
+        });
+        return Ok(());
+    }
+    drop(original);
     fs::remove_dir(parent)?;
     Ok(())
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn cleanup_retries_a_locked_zip_without_deleting_a_replacement() -> Result<()> {
+        for replace in [false, true] {
+            let dir = tempfile::Builder::new()
+                .prefix("XiaomiConnect-Send-")
+                .tempdir()?;
+            let path = dir.path().join(format!(
+                "{}.zip",
+                dir.path().file_name().unwrap().to_string_lossy()
+            ));
+            fs::write(&path, b"zip")?;
+            let lock = OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&path)?;
+            remove(&path)?;
+            assert!(path.exists());
+            drop(lock);
+            if replace {
+                fs::rename(&path, dir.path().join("moved.zip"))?;
+                fs::write(&path, b"replacement")?;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            if replace {
+                assert_eq!(fs::read(&path)?, b"replacement");
+            } else {
+                assert!(!dir.path().exists());
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn archive_supports_folders_and_mixed_locations() -> Result<()> {
         let temp = tempfile::tempdir()?;
