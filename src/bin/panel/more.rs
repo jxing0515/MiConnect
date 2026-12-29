@@ -1,6 +1,39 @@
 use super::*;
 use session::{AccountAction, CastMode, MoreRequest, Section};
 
+impl Selection {
+    fn submit_confirmation(&mut self, cmd: &Sender<Action>) {
+        if let Some((_, request)) = &self.more_confirm
+            && cmd.try_send(Action::More(request.clone())).is_ok()
+        {
+            self.more_confirm = None;
+        }
+    }
+}
+
+#[test]
+fn shortcut_confirmation_is_consumed_only_after_submission() {
+    let (cmd, rx) = async_channel::unbounded();
+    rx.close();
+    let mut selection = Selection {
+        more_confirm: Some((
+            "修改快捷键？".into(),
+            MoreRequest::Shortcut(1, "Ctrl+A".into(), "Alt+B".into()),
+        )),
+        ..Default::default()
+    };
+    selection.submit_confirmation(&cmd);
+    assert!(selection.more_confirm.is_some());
+    let (cmd, rx) = async_channel::unbounded();
+    selection.submit_confirmation(&cmd);
+    selection.submit_confirmation(&cmd);
+    assert!(selection.more_confirm.is_none());
+    assert!(
+        matches!(rx.try_recv(), Ok(Action::More(MoreRequest::Shortcut(1, old, new))) if old == "Ctrl+A" && new == "Alt+B")
+    );
+    assert!(rx.is_empty());
+}
+
 impl Panel {
     pub(super) fn page_request(&self, section: Section) -> MoreRequest {
         match (section, self.settings) {
@@ -20,7 +53,7 @@ impl Panel {
         self.selection.more_confirm = None;
         self.selection.shortcut = None;
         self.selection.cast_code.clear();
-        let _ = self.cmd.try_send(Action::More(MoreRequest::Read(section)));
+        self.apply_setting(MoreRequest::Read(section), cx);
         cx.notify();
     }
 
@@ -121,11 +154,13 @@ impl Panel {
         row
     }
 
-    fn apply_setting(&mut self, request: MoreRequest, cx: &mut Context<Self>) {
+    pub(super) fn apply_setting(&mut self, request: MoreRequest, cx: &mut Context<Self>) -> bool {
         if self.cmd.try_send(Action::More(request)).is_err() {
             self.view.more.note = "互联已断开，操作未提交".into();
             cx.notify();
+            return false;
         }
+        true
     }
 
     pub(super) fn more(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -149,8 +184,12 @@ impl Panel {
             .overflow_y_scroll()
             .gap_2();
         if let Some((question, _)) = &self.selection.more_confirm {
+            let closed = self.cmd.is_closed();
             body =
                 body.child(fluent::card(self.dark).p_4().child(question.clone()))
+                    .when(closed, |body| {
+                        body.child(note("互联已断开，操作未提交。请返回并重新打开 MiConnect。"))
+                    })
                     .child(
                         div()
                             .flex()
@@ -161,14 +200,14 @@ impl Panel {
                                     cx.notify();
                                 },
                             )))
-                            .child(button("确认").id("more-yes").on_click(cx.listener(
-                                |p, _, _, cx| {
-                                    if let Some((_, request)) = p.selection.more_confirm.take() {
-                                        p.apply_setting(request, cx);
+                            .when(!closed, |row| {
+                                row.child(button("确认").id("more-yes").on_click(cx.listener(
+                                    |p, _, _, cx| {
+                                        p.selection.submit_confirmation(&p.cmd);
                                         cx.notify();
-                                    }
-                                },
-                            ))),
+                                    },
+                                )))
+                            }),
                     );
         } else {
             if !features {
@@ -191,8 +230,8 @@ impl Panel {
                             },
                         }))
                         .child(button("刷新").id("more-refresh").on_click(cx.listener(
-                            move |p, _, _, _| {
-                                let _ = p.cmd.try_send(Action::More(p.page_request(section)));
+                            move |p, _, _, cx| {
+                                p.apply_setting(p.page_request(section), cx);
                             },
                         ))),
                 );
@@ -303,12 +342,14 @@ impl Panel {
                                     button("验证").id("cast-verify").on_click(cx.listener(
                                         move |p, _, _, cx| {
                                             if p.selection.cast_code.len() == 4 {
-                                                let code =
-                                                    std::mem::take(&mut p.selection.cast_code);
-                                                let _ = p.cmd.try_send(Action::More(
-                                                    MoreRequest::VerifyCast(verify.clone(), code),
-                                                ));
-                                                cx.notify();
+                                                let request = MoreRequest::VerifyCast(
+                                                    verify.clone(),
+                                                    p.selection.cast_code.clone(),
+                                                );
+                                                if p.apply_setting(request, cx) {
+                                                    p.selection.cast_code.clear();
+                                                    cx.notify();
+                                                }
                                             }
                                         },
                                     ))
@@ -331,18 +372,17 @@ impl Panel {
                                     .child({
                                         let target = target.clone();
                                         button("刷新窗口").id("cast-windows-refresh").on_click(
-                                            cx.listener(move |p, _, _, _| {
-                                                let _ = p.cmd.try_send(Action::More(
+                                            cx.listener(move |p, _, _, cx| {
+                                                p.apply_setting(
                                                     MoreRequest::CastWindows(target.clone()),
-                                                ));
+                                                    cx,
+                                                );
                                             }),
                                         )
                                     })
                                     .child(button("返回").id("cast-windows-close").on_click(
-                                        cx.listener(|p, _, _, _| {
-                                            let _ = p.cmd.try_send(Action::More(
-                                                MoreRequest::CloseCastWindows,
-                                            ));
+                                        cx.listener(|p, _, _, cx| {
+                                            p.apply_setting(MoreRequest::CloseCastWindows, cx);
                                         }),
                                     )),
                             );
@@ -381,10 +421,11 @@ impl Panel {
                                         let device = device.clone();
                                         row = row.child(
                                             button(mode.label()).id(("cast-pick", i)).on_click(
-                                                cx.listener(move |p, _, _, _| {
-                                                    let _ = p.cmd.try_send(Action::More(
+                                                cx.listener(move |p, _, _, cx| {
+                                                    p.apply_setting(
                                                         MoreRequest::CastWindows(device.clone()),
-                                                    ));
+                                                        cx,
+                                                    );
                                                 }),
                                             ),
                                         );
@@ -506,10 +547,8 @@ impl Panel {
                                         .child(note(notice.detail.clone())),
                                 )
                                 .child(button("关闭").id(("dismiss-notice", i)).on_click(
-                                    cx.listener(move |p, _, _, _| {
-                                        let _ = p.cmd.try_send(Action::More(
-                                            MoreRequest::DismissNotice(revision),
-                                        ));
+                                    cx.listener(move |p, _, _, cx| {
+                                        p.apply_setting(MoreRequest::DismissNotice(revision), cx);
                                     }),
                                 )),
                         );
@@ -710,8 +749,8 @@ impl Panel {
                         }
                         let mut radio_row = div().flex().gap_1().flex_wrap();
                         radio_row = radio_row.child(button("重新检查").id("radio-check").on_click(
-                            cx.listener(|p, _, _, _| {
-                                let _ = p.cmd.try_send(Action::More(MoreRequest::ReadRadio));
+                            cx.listener(|p, _, _, cx| {
+                                p.apply_setting(MoreRequest::ReadRadio, cx);
                             }),
                         ));
                         if self.view.listening
@@ -1106,17 +1145,19 @@ impl Panel {
                         }
                         body = body
                             .child(button("管理小米账号").id("account-manage").on_click(
-                                cx.listener(|p, _, _, _| {
-                                    let _ = p.cmd.try_send(Action::More(MoreRequest::Account(
-                                        AccountAction::Manage,
-                                    )));
+                                cx.listener(|p, _, _, cx| {
+                                    p.apply_setting(
+                                        MoreRequest::Account(AccountAction::Manage),
+                                        cx,
+                                    );
                                 }),
                             ))
                             .child(button("查看电脑信息").id("computer-info").on_click(
-                                cx.listener(|p, _, _, _| {
-                                    let _ = p.cmd.try_send(Action::More(MoreRequest::Account(
-                                        AccountAction::ComputerInfo,
-                                    )));
+                                cx.listener(|p, _, _, cx| {
+                                    p.apply_setting(
+                                        MoreRequest::Account(AccountAction::ComputerInfo),
+                                        cx,
+                                    );
                                 }),
                             ));
                     }

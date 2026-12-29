@@ -220,10 +220,11 @@ impl Panel {
                             row.child(
                                 button(if pinned { "取消置顶" } else { "置顶" })
                                     .id(("pin", i))
-                                    .on_click(cx.listener(move |p, _, _, _| {
-                                        let _ = p.cmd.try_send(Action::More(
+                                    .on_click(cx.listener(move |p, _, _, cx| {
+                                        p.apply_setting(
                                             MoreRequest::PinDevice(id.clone(), !pinned),
-                                        ));
+                                            cx,
+                                        );
                                     })),
                             )
                         }),
@@ -257,10 +258,8 @@ impl Panel {
                             page == Features && self.selection.more_confirm.is_none(),
                             |h| {
                                 h.child(button("刷新").id("refresh-features").on_click(
-                                    cx.listener(|p, _, _, _| {
-                                        let _ = p.cmd.try_send(Action::More(MoreRequest::Read(
-                                            Section::Settings,
-                                        )));
+                                    cx.listener(|p, _, _, cx| {
+                                        p.apply_setting(MoreRequest::Read(Section::Settings), cx);
                                     }),
                                 ))
                             },
