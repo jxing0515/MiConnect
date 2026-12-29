@@ -200,9 +200,32 @@ impl Panel {
     }
 
     pub(super) fn send_bar(&self, cx: &mut Context<Self>) -> gpui::Div {
+        if self.view.tools.preparing_send {
+            let mut bar = div().flex_none().flex().items_center().gap_3().pt_3();
+            if let Some(cancel) = self.view.tools.preparation_cancel() {
+                bar = bar
+                    .child(note(self.view.tools.share_note.clone()).flex_1())
+                    .child(
+                        button("取消准备")
+                            .id("cancel-preparation")
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                if cancel() {
+                                    cx.notify();
+                                }
+                            })),
+                    );
+            } else {
+                bar = bar.child(note(if self.view.tools.cancelling_preparation() {
+                    "正在取消准备…".into()
+                } else {
+                    self.view.tools.share_note.clone()
+                }));
+            }
+            return bar;
+        }
         let s = &self.selection;
         let targets = &self.view.tools.targets;
-        let ready = !self.view.tools.preparing_send && s.ready(targets);
+        let ready = s.ready(targets);
         let text = match &s.target {
             None => "请选择接收设备".into(),
             Some(t) if !targets.contains(t) => "设备已变化，请重新选择".into(),

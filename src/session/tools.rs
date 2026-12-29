@@ -18,6 +18,7 @@ async fn rpc(_: Option<u32>, method: &str, params: Value) -> Result<Value> {
     }
     Ok(match method {
         NEARBY => {
+            tokio::task::yield_now().await;
             json!({"devices":[{"id":"123","name":"测试手机"},{"id":7,"name":"离线","offline":true}]})
         }
         STATUS => TASK_STATUS
@@ -259,6 +260,7 @@ pub struct Tools {
     pub tasks: Vec<TransferTask>,
     pub unsent: Option<std::sync::Arc<[PathBuf]>>,
     pub preparing_send: bool,
+    preparation: Option<std::sync::Arc<archive::Preparation>>,
     active_transfers: bool,
     check_idle_after: Option<Instant>,
     pub receive_scope: Option<ReceiveScope>,
@@ -524,6 +526,18 @@ fn task_rows(status: &Value, progress: &Value) -> Vec<TransferTask> {
         .collect()
 }
 impl Tools {
+    pub fn cancelling_preparation(&self) -> bool {
+        self.preparation
+            .as_ref()
+            .is_some_and(|flag| flag.cancelled())
+    }
+    pub fn preparation_cancel(&self) -> Option<impl Fn() -> bool + use<>> {
+        let flag = self.preparation.clone()?;
+        if !flag.is_open() {
+            return None;
+        }
+        Some(move || flag.cancel())
+    }
     fn await_transfer_status(&mut self) {
         // A submission can precede its first status row by several polling cycles.
         self.active_transfers = true;
@@ -1612,7 +1626,9 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
             }
         }),
         Request::Send(to, original) => {
+            let cancel = archive::Cancel::default();
             tx.send_modify(|c| {
+                c.tools.preparation = Some(cancel.0.clone());
                 c.tools.unsent = None;
                 c.tools.preparing_send = true;
                 c.tools.share_note = "正在核对接收方…".into();
@@ -1630,34 +1646,61 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
                     c.tools.share_note =
                         format!("正在检查 {} 项，文件夹和多目录文件将打包…", original.len())
                 });
-                match archive::prepare(original.clone()).await {
+                let updates = tx.clone();
+                let mut last: Option<Instant> = None;
+                let progress = move |files: usize, bytes: u64| {
+                    if last.is_some_and(|at| at.elapsed() < Duration::from_millis(200)) {
+                        return;
+                    }
+                    last = Some(Instant::now());
+                    updates.send_modify(|c| {
+                        c.tools.share_note = format!(
+                            "打包中 · 已完成 {files} 个文件 · 已写入 {:.1} MiB",
+                            bytes as f64 / 1048576.0
+                        )
+                    });
+                };
+                match archive::prepare(original.clone(), cancel.0.clone(), progress).await {
                     Ok(file) => prepared = file,
                     Err(error) => {
+                        let cancelled = !cancel.0.close();
                         tx.send_modify(|c| {
+                            c.tools.preparation = None;
                             c.tools.preparing_send = false;
                             c.tools.unsent = (!original.is_empty()).then_some(original);
-                            c.tools.share_note = format!("文件准备失败，未发送：{error:#}");
+                            c.tools.share_note = if cancelled {
+                                "已取消准备，未发送".into()
+                            } else {
+                                format!("文件准备失败，未发送：{error:#}")
+                            };
                         });
                         return;
                     }
                 }
             }
             let valid = valid
+                && !cancel.0.cancelled()
                 && tx.borrow().tools.targets.contains(&to)
-                && (prepared.is_none()
-                    || rpc(pid, NEARBY, json!({}))
+                && (prepared.is_none() || {
+                    tx.send_modify(|c| c.tools.share_note = "打包完成，正在核对接收方…".into());
+                    rpc(pid, NEARBY, json!({}))
                         .await
                         .and_then(|v| targets(&v))
-                        .is_ok_and(|items| items.contains(&to)));
+                        .is_ok_and(|items| items.contains(&to))
+                });
             let paths = prepared
                 .as_ref()
                 .map_or(original.as_ref(), |file| std::slice::from_ref(&file.path));
             let mut submitted = false;
-            let note = if !valid {
+            let args = (valid && prepared.as_ref().is_none_or(|file| file.path.is_file()))
+                .then(|| payload(&to, paths).ok())
+                .flatten();
+            // Only one side can claim this batch: cancellation or submission.
+            let note = if !cancel.0.close() {
+                "已取消准备，未发送"
+            } else if !valid {
                 "接收方已变化，未发送"
-            } else if prepared.as_ref().is_none_or(|file| file.path.is_file())
-                && let Ok(args) = payload(&to, paths)
-            {
+            } else if let Some(args) = args {
                 if let Some(file) = prepared.take() {
                     let path = file.persist();
                     staged_path = Some(path.clone());
@@ -1672,7 +1715,9 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
                         })
                     });
                 }
-                tx.send_if_modified(|c| {
+                tx.send_modify(|c| {
+                    c.tools.preparation = None;
+                    c.tools.share_note = "正在提交发送任务…".into();
                     // Once the RPC starts, disconnection no longer proves the files were not sent.
                     if let Some(pending) = &c.pending_send {
                         pending.send_modify(|slot| {
@@ -1680,7 +1725,6 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
                         });
                     }
                     c.transfer_inflight = true;
-                    false
                 });
                 submitted = true;
                 let confirmed = rpc(pid, "smartshare.midrop.createSendTask", args)
@@ -1704,6 +1748,7 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
                 "文件已变化，未发送"
             };
             tx.send_modify(|c| {
+                c.tools.preparation = None;
                 c.tools.preparing_send = false;
                 if submitted {
                     c.tools.await_transfer_status();
@@ -2464,6 +2509,46 @@ mod tests {
         assert!(!path.exists());
         Ok(())
     }
+    #[tokio::test]
+    async fn cancelling_preparation_keeps_selection_and_cannot_cancel_next_send() -> Result<()> {
+        let tx = context();
+        handle(Some(7), &tx, Request::Share).await;
+        let target = tx.borrow().tools.targets[0].clone();
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("a.txt");
+        std::fs::write(&path, b"abc")?;
+        let send = || {
+            handle(
+                Some(7),
+                &tx,
+                Request::Send(target.clone(), [path.clone()].into()),
+            )
+        };
+        let (_, old) = tokio::join!(biased; send(), async {
+            let snapshot = tx.borrow().tools.preparation_cancel().unwrap();
+            assert!(snapshot());
+            assert!(tx.borrow().tools.cancelling_preparation());
+            snapshot
+        });
+        assert!(calls("smartshare.midrop.createSendTask").is_empty());
+        assert_eq!(
+            tx.borrow().tools.unsent.as_deref(),
+            Some(std::slice::from_ref(&path))
+        );
+        assert!(tx.borrow().tools.share_note.contains("已取消"));
+        let (_, (next, late_cancel)) = tokio::join!(biased; send(), async {
+            assert!(!old());
+            let snapshot = tx.borrow().tools.clone();
+            let late_cancel = snapshot.preparation_cancel().unwrap();
+            (snapshot, late_cancel)
+        });
+        assert_eq!(calls("smartshare.midrop.createSendTask").len(), 1);
+        assert!(!late_cancel());
+        assert!(next.preparation_cancel().is_none());
+        assert!(!next.cancelling_preparation());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn missing_file_in_batch_identifies_the_item_without_sending() -> Result<()> {
         let tx = context();

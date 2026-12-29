@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU8, Ordering},
     },
 };
 use tempfile::TempDir;
@@ -27,14 +27,48 @@ impl Prepared {
         path
     }
 }
-struct Cancel(Arc<AtomicBool>);
-impl Drop for Cancel {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+#[derive(Default)]
+pub(super) struct Preparation(AtomicU8);
+impl Preparation {
+    const OPEN: u8 = 0;
+    const CANCELLED: u8 = 1;
+    const CLOSED: u8 = 2;
+    pub fn is_open(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::OPEN
+    }
+    pub fn cancel(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::OPEN,
+                Self::CANCELLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+    pub fn cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::CANCELLED
+    }
+    pub fn close(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::OPEN,
+                Self::CLOSED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
     }
 }
-fn check_cancel(cancel: &AtomicBool) -> Result<()> {
-    ensure!(!cancel.load(Ordering::Acquire), "已取消打包");
+#[derive(Default)]
+pub(super) struct Cancel(pub Arc<Preparation>);
+impl Drop for Cancel {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+fn check_cancel(cancel: &Preparation) -> Result<()> {
+    ensure!(!cancel.cancelled(), "已取消打包");
     Ok(())
 }
 fn checked_metadata(path: &Path) -> Result<fs::Metadata> {
@@ -63,9 +97,11 @@ pub(super) fn needs_archive(paths: &[PathBuf]) -> bool {
             .any(|p| p.is_dir() || p.parent() != first.parent())
     })
 }
-pub(super) async fn prepare(paths: Arc<[PathBuf]>) -> Result<Option<Prepared>> {
-    let cancel = Cancel(Arc::new(AtomicBool::new(false)));
-    let flag = cancel.0.clone();
+pub(super) async fn prepare(
+    paths: Arc<[PathBuf]>,
+    flag: Arc<Preparation>,
+    progress: impl FnMut(usize, u64) + Send + 'static,
+) -> Result<Option<Prepared>> {
     tokio::task::spawn_blocking(move || {
         let first = paths.first().context("请选择文件或文件夹")?;
         for path in paths.iter() {
@@ -78,7 +114,7 @@ pub(super) async fn prepare(paths: Arc<[PathBuf]>) -> Result<Option<Prepared>> {
                 .metadata()
                 .with_context(|| format!("无法读取“{}”，请检查文件是否仍存在", path.display()))?;
             if metadata.is_dir() || path.parent() != first.parent() {
-                return create(&paths, &flag).map(Some);
+                return create(&paths, &flag, progress).map(Some);
             }
             ensure!(metadata.is_file(), "“{}”不是普通文件", path.display());
         }
@@ -86,7 +122,12 @@ pub(super) async fn prepare(paths: Arc<[PathBuf]>) -> Result<Option<Prepared>> {
     })
     .await?
 }
-fn create(paths: &[PathBuf], cancel: &AtomicBool) -> Result<Prepared> {
+fn create(
+    paths: &[PathBuf],
+    cancel: &Preparation,
+    mut progress: impl FnMut(usize, u64),
+) -> Result<Prepared> {
+    progress(0, 0);
     ensure!(!paths.is_empty(), "请选择文件或文件夹");
     let mut names = HashSet::new();
     let mut entries = Vec::new();
@@ -123,6 +164,7 @@ fn create(paths: &[PathBuf], cancel: &AtomicBool) -> Result<Prepared> {
         .compression_method(CompressionMethod::Stored)
         .large_file(true);
     let mut buffer = vec![0u8; 1024 * 1024];
+    let (mut files, mut bytes) = (0, 0);
     while let Some((source, entry)) = entries.pop() {
         check_cancel(cancel)?;
         let metadata = checked_metadata(&source).with_context(|| format!("无法打包“{entry}”"))?;
@@ -154,7 +196,11 @@ fn create(paths: &[PathBuf], cancel: &AtomicBool) -> Result<Prepared> {
                     break;
                 }
                 zip.write_all(&buffer[..count])?;
+                bytes += count as u64;
+                progress(files, bytes);
             }
+            files += 1;
+            progress(files, bytes);
         }
     }
     zip.finish()?.sync_all()?;
@@ -192,7 +238,18 @@ mod tests {
         let other = temp.path().join("other.txt");
         fs::write(&other, b"def")?;
         let paths = vec![folder, other];
-        let prepared = create(&paths, &AtomicBool::new(false))?;
+        let mut totals = (0, 0);
+        let prepared = create(&paths, &Preparation::default(), |files, bytes| {
+            totals = (files, bytes)
+        })?;
+        assert_eq!(totals, (2, 6));
+        let stop = Preparation::default();
+        let cancelled = create(&paths, &stop, |_, bytes| {
+            if bytes > 0 {
+                stop.cancel();
+            }
+        });
+        assert!(cancelled.err().unwrap().to_string().contains("已取消"));
         let mut archive = zip::ZipArchive::new(File::open(&prepared.path)?)?;
         assert!(archive.by_name("folder/empty/")?.is_dir());
         let mut data = String::new();

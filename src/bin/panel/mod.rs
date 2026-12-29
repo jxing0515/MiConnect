@@ -662,7 +662,7 @@ impl Panel {
                     list = list.child(options);
                 }
                 list = list.child(self.payload_card(cx));
-                if !t.share_note.is_empty() {
+                if !t.preparing_send && !t.share_note.is_empty() {
                     list = list.child(note(t.share_note.clone()).flex_none())
                 }
                 if let Some(received) = t
