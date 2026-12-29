@@ -488,6 +488,15 @@ pub fn cached_package() -> Option<PathBuf> {
         .filter(|p| p.is_file())
 }
 
+#[derive(Debug)]
+pub struct PackageUnavailable(&'static str);
+
+impl std::fmt::Display for PackageUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
 fn check_package(path: &Path) -> Result<()> {
     let mut components = path.components();
     ensure!(
@@ -566,14 +575,16 @@ pub fn run(
         let file = package
             .map(Path::to_path_buf)
             .or_else(cached_package)
-            .context("未找到安装包。请先下载原厂包，或选择本地 6.0.2.47 EXE。")?;
+            .context(PackageUnavailable(
+                "未找到安装包。请先下载原厂包，或选择本地 6.0.2.47 EXE。",
+            ))?;
         check_package(&file)
             .and_then(|_| verify_signed_file(&file).context("原厂包签名或发布者校验失败"))
-            .context(if package.is_some() {
+            .context(PackageUnavailable(if package.is_some() {
                 "本地包不可用，请重新选择 6.0.2.47 原厂 EXE，或点击“下载原厂包”。"
             } else {
                 "缓存不可用，请点击“下载原厂包”重新获取，或选择本地包。"
-            })?;
+            }))?;
         resolved = Some(file);
     }
     let package = resolved.as_deref();

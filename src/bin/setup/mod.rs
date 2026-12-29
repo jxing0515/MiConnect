@@ -99,6 +99,7 @@ pub(super) fn handle(args: &[String]) -> bool {
                         })
                         .filter(|p| p.is_file()),
                     notes: deploy::dependency_notes(),
+                    rejected: false,
                     download_ticket: None,
                     busy: None,
                     message: String::new(),
@@ -130,6 +131,7 @@ struct Setup {
     launch: std::rc::Rc<std::cell::Cell<bool>>,
     state: deploy::State,
     package: Option<PathBuf>,
+    rejected: bool,
     notes: Vec<String>,
     busy: Option<Task>,
     download_ticket: Option<tempfile::NamedTempFile>,
@@ -152,15 +154,27 @@ fn control(label: &'static str) -> gpui::Div {
         .child(label)
 }
 
-fn needs_download(task: Task, has_source: bool) -> bool {
-    !has_source && matches!(task, Task::Install | Task::Repair)
+fn needs_download(task: Task, has_source: bool, rejected: bool) -> bool {
+    (!has_source || rejected) && matches!(task, Task::Install | Task::Repair)
+}
+
+#[test]
+fn missing_local_package_offers_download_without_retrying_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("gone.exe");
+    let error = deploy::run(Task::Install, Some(&file), false, None).unwrap_err();
+    let rejected = error.is::<deploy::PackageUnavailable>();
+    assert!(needs_download(Task::Install, true, rejected));
+    assert!(needs_download(Task::Repair, true, rejected));
+    assert!(!needs_download(Task::Verify, true, rejected));
+    assert!(error.to_string().contains("下载原厂包"));
 }
 
 #[test]
 fn download_only_for_missing_deployment_source() {
     for task in [Task::Install, Task::Repair] {
-        assert!(needs_download(task, false));
-        assert!(!needs_download(task, true));
+        assert!(needs_download(task, false, false));
+        assert!(!needs_download(task, true, false));
     }
     for task in [
         Task::Uninstall,
@@ -168,7 +182,7 @@ fn download_only_for_missing_deployment_source() {
         Task::Verify,
         Task::Status,
     ] {
-        assert!(!needs_download(task, false));
+        assert!(!needs_download(task, false, false));
     }
 }
 
@@ -239,6 +253,9 @@ impl Setup {
                 s.busy = None;
                 if task == Task::Download && s.download_ticket.take().is_none() {
                     s.message = if result.is_ok() {
+                        if s.package.is_none() {
+                            s.rejected = false;
+                        }
                         "已取消后续操作。下载已完成，安装包已缓存。"
                     } else {
                         "已取消下载，未继续安装或修复。"
@@ -248,6 +265,18 @@ impl Setup {
                     return;
                 }
                 s.failed = result.as_ref().is_err_and(|e| !deploy::cancelled(e));
+                match &result {
+                    Err(e) if e.is::<deploy::PackageUnavailable>() => s.rejected = true,
+                    Ok(_)
+                        if matches!(
+                            task,
+                            Task::Verify | Task::Download | Task::Install | Task::Repair
+                        ) =>
+                    {
+                        s.rejected = false
+                    }
+                    _ => {}
+                }
                 s.message = match result {
                     Ok(None) => {
                         cx.quit();
@@ -280,14 +309,17 @@ impl Setup {
         .detach();
     }
 
-    fn action(&self, task: Task, primary: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let download = needs_download(
-            task,
-            self.package.is_some() || deploy::cached_package().is_some(),
-        );
+    fn action(
+        &self,
+        task: Task,
+        primary: bool,
+        download: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let label = match task {
             Task::Install if download => "下载并安装 · 770 MiB",
             Task::Repair if download => "下载并修复 · 770 MiB",
+            Task::Verify if self.rejected => "重新校验",
             Task::Uninstall => "仅卸载运行时…",
             Task::FullUninstall => "卸载 MiConnect…",
             _ => task.label(),
@@ -444,6 +476,9 @@ impl Render for Setup {
             });
         let source = card()
             .child(heading("小米电脑管家 6.0.2.47"))
+            .when(self.rejected, |c| {
+                c.child("当前安装包未通过检查。可重新选择，或在文件恢复后重新校验。")
+            })
             .child(div().text_size(px(13.)).opacity(0.8).child(label))
             .child(
                 row()
@@ -456,6 +491,7 @@ impl Render for Setup {
                                     .pick_file()
                                 {
                                     s.package = Some(path);
+                                    s.rejected = false;
                                     s.message.clear();
                                 }
                                 w.activate_window();
@@ -463,13 +499,14 @@ impl Render for Setup {
                             })),
                     )
                     .when(has_source, |r| {
-                        r.child(self.action(Task::Verify, false, cx))
+                        r.child(self.action(Task::Verify, false, false, cx))
                     })
-                    .child(self.action(Task::Download, false, cx))
+                    .child(self.action(Task::Download, false, false, cx))
                     .when(self.package.is_some() && cached.is_some(), |r| {
                         r.child(control("改用缓存").id("cache").on_click(cx.listener(
                             |s, _, _, cx| {
                                 s.package = None;
+                                s.rejected = false;
                                 s.message.clear();
                                 cx.notify();
                             },
@@ -506,10 +543,15 @@ impl Render for Setup {
         }
         for task in [Task::Install, Task::Repair] {
             if task.allowed(self.state.mode) && self.state.account != Account::Conflict {
-                commands = commands.child(self.action(task, !self.state.ready, cx));
+                commands = commands.child(self.action(
+                    task,
+                    !self.state.ready,
+                    needs_download(task, has_source, self.rejected),
+                    cx,
+                ));
             }
         }
-        root = root.child(commands.child(self.action(Task::Status, false, cx)));
+        root = root.child(commands.child(self.action(Task::Status, false, false, cx)));
         if !self.notes.is_empty() {
             root = root.child(
                 card()
@@ -529,9 +571,9 @@ impl Render for Setup {
                     .child(
                         row()
                             .when(self.state.mode == Mode::Owned, |r| {
-                                r.child(self.action(Task::Uninstall, false, cx))
+                                r.child(self.action(Task::Uninstall, false, false, cx))
                             })
-                            .child(self.action(Task::FullUninstall, false, cx)),
+                            .child(self.action(Task::FullUninstall, false, false, cx)),
                     ),
             );
         }

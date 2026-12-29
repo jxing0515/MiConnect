@@ -116,14 +116,31 @@ pub(super) fn run(progress: Option<&async_channel::Sender<String>>) -> Result<bo
     if let Some(progress) = progress {
         let _ = progress.force_send("正在清理当前程序的系统入口，完成后将自动退出…".into());
     }
-    if shell::startup()? == shell::Startup::Enabled {
-        shell::set_startup(false)?;
+    cleanup_result(mode, cleanup(&exe))
+}
+
+fn cleanup_result(mode: Mode, result: Result<()>) -> Result<bool> {
+    // A cancellation code after confirmation is a cleanup failure, not a declined UAC prompt.
+    result.map_err(|error| {
+        let status = if mode == Mode::Owned {
+            "已移除自管运行时。"
+        } else {
+            ""
+        };
+        anyhow::anyhow!("{status}程序清理未完成，请处理以下问题后重试“卸载 MiConnect”。\n{error:#}")
+    })?;
+    Ok(true)
+}
+
+fn cleanup(exe: &Path) -> Result<()> {
+    if shell::startup().context("无法检查登录启动项")? == shell::Startup::Enabled {
+        shell::set_startup(false).context("无法移除登录启动项")?;
     }
-    if shell::send_to()? == shell::SendTo::Installed {
-        shell::set_send_to(false)?;
+    if shell::send_to().context("无法检查“发送到”菜单")? == shell::SendTo::Installed {
+        shell::set_send_to(false).context("无法移除“发送到”菜单")?;
     }
-    if shell::explorer()? == shell::SendTo::Installed {
-        shell::set_explorer(false)?;
+    if shell::explorer().context("无法检查右键菜单")? == shell::SendTo::Installed {
+        shell::set_explorer(false).context("无法移除右键菜单")?;
     }
     let mut child = Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
         .current_dir(r"C:\Windows\System32")
@@ -132,17 +149,32 @@ pub(super) fn run(progress: Option<&async_channel::Sender<String>>) -> Result<bo
             r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules",
         )
         .env("MC_PID", std::process::id().to_string())
-        .env("MC_EXE", &exe)
+        .env("MC_EXE", exe)
         .env("MC_KEY", KEY)
-        .env("MC_CMD", command(&exe))
+        .env("MC_CMD", command(exe))
         .args(["-NoProfile", "-NonInteractive", "-Command", FINISH])
         .creation_flags(0x08000000)
         .stdout(Stdio::piped())
-        .spawn()?;
+        .spawn()
+        .context("无法启动程序清理进程")?;
     let mut reply = String::new();
     BufReader::new(child.stdout.take().context("无法读取清理状态")?).read_line(&mut reply)?;
     ensure!(reply.trim() == "ready", "无法启动程序清理：{reply}");
-    Ok(true)
+    Ok(())
+}
+
+#[test]
+fn cleanup_failure_is_not_a_cancelled_confirmation() {
+    for mode in [Mode::Owned, Mode::Fresh, Mode::External] {
+        let failure = std::io::Error::from_raw_os_error(1223);
+        let error = cleanup_result(mode, Err(failure.into())).unwrap_err();
+        assert!(!deploy::cancelled(&error));
+        assert_eq!(
+            error.to_string().contains("已移除自管运行时"),
+            mode == Mode::Owned
+        );
+        assert!(error.to_string().contains("重试"));
+    }
 }
 
 #[test]
