@@ -8,6 +8,36 @@ mod name_field;
 mod share;
 
 const ANSWER_RETRY: &str = "请求未提交，请重试或返回。";
+
+fn refresh_receiver(tools: &mut session::Tools, cmd: &Sender<Action>) {
+    if tools.receiver_loading {
+        return;
+    }
+    if cmd.try_send(Action::Tool(Request::Receiver(true))).is_ok() {
+        tools.receiver_loading = true;
+        tools.receiver_note.clear();
+    } else {
+        tools.receiver_note = "刷新请求未提交，请检查连接后重试。".into();
+    }
+}
+
+#[test]
+fn receiver_refresh_skips_duplicates_and_recovers_after_failure() {
+    let mut tools = session::Tools::default();
+    let (cmd, rx) = async_channel::bounded(1);
+    rx.close();
+    refresh_receiver(&mut tools, &cmd);
+    assert!(!tools.receiver_loading && tools.receiver_note.contains("重试"));
+    let (cmd, rx) = async_channel::unbounded();
+    refresh_receiver(&mut tools, &cmd);
+    refresh_receiver(&mut tools, &cmd);
+    assert!(tools.receiver_loading && tools.receiver_note.is_empty());
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Action::Tool(Request::Receiver(true)))
+    ));
+    assert!(rx.is_empty());
+}
 type ShareConfirmation = std::rc::Rc<(String, Request)>;
 
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -436,7 +466,7 @@ impl Panel {
                 p.selection.picking = false;
                 if p.view.tools.download_folder.as_deref() != Some(previous.as_str()) {
                     if p.view.tools.download_folder.is_none() {
-                        let _ = p.cmd.try_send(Action::Tool(Request::Receiver(true)));
+                        refresh_receiver(&mut p.view.tools, &p.cmd);
                     }
                     if picked.is_some() {
                         p.view.tools.share_note = "接收目录已变化或暂不可用，请重新选择".into();
@@ -496,29 +526,34 @@ impl Panel {
             } else {
                 "跨设备历史记录"
             }));
-        header = header.child(button("刷新").id("refresh-tool").on_click(cx.listener(
-            move |p, _, _, cx| {
-                let request = if receiver {
-                    Request::Receiver(true)
-                } else if share {
-                    Request::Share
-                } else {
-                    Request::Clipboard
-                };
-                if p.cmd.try_send(Action::Tool(request)).is_err() {
-                    let t = &mut p.view.tools;
-                    let message = if receiver {
-                        &mut t.receiver_note
-                    } else if share {
-                        &mut t.share_note
+        if receiver && t.receiver_loading {
+            header = header.child(note("正在刷新接收设置…"));
+        } else {
+            header = header.child(button("刷新").id("refresh-tool").on_click(cx.listener(
+                move |p, _, _, cx| {
+                    if receiver {
+                        refresh_receiver(&mut p.view.tools, &p.cmd);
+                        cx.notify();
+                        return;
+                    }
+                    let request = if share {
+                        Request::Share
                     } else {
-                        &mut t.clip_note
+                        Request::Clipboard
                     };
-                    *message = "刷新请求未提交，请检查连接后重试。".into();
-                    cx.notify();
-                }
-            },
-        )));
+                    if p.cmd.try_send(Action::Tool(request)).is_err() {
+                        let t = &mut p.view.tools;
+                        let message = if share {
+                            &mut t.share_note
+                        } else {
+                            &mut t.clip_note
+                        };
+                        *message = "刷新请求未提交，请检查连接后重试。".into();
+                        cx.notify();
+                    }
+                },
+            )));
+        }
         if share {
             if let Some((original, field)) = &self.selection.name_editor
                 && self.selection.share_confirm.is_none()
@@ -614,6 +649,7 @@ impl Panel {
                     && t.receive_scope.is_none()
                     && t.download_folder.is_none()
                     && t.receiver_note.is_empty()
+                    && !t.receiver_loading
                 {
                     list = list.child(fluent::card(self.dark).p_4().child(fluent::identity(
                         "\u{e896}",

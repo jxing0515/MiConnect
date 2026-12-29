@@ -145,20 +145,24 @@ impl Panel {
         if self.settings == Some(Receive) && page != Receive {
             let _ = self.cmd.try_send(Action::Tool(Request::Receiver(false)));
         }
+        let entering = self.settings != Some(page);
         self.selection.switch_settings(self.settings, page);
         self.settings = Some(page);
+        if page == Receive {
+            // Reopening after a queued close must always register the settings window again.
+            if entering {
+                self.view.tools.receiver_loading = false;
+            }
+            refresh_receiver(&mut self.view.tools, &self.cmd);
+            cx.notify();
+            return;
+        }
         let action = match page {
-            Receive => Action::Tool(Request::Receiver(true)),
             Devices => Action::Refresh,
             _ => Action::More(self.page_request(self.selection.more_section)),
         };
         if self.cmd.try_send(action).is_err() {
-            let message = "未能加载最新设置，请重新连接后刷新。";
-            if page == Receive {
-                self.view.tools.receiver_note = message.into();
-            } else {
-                self.view.more.note = message.into();
-            }
+            self.view.more.note = "未能加载最新设置，请重新连接后刷新。".into();
         }
         cx.notify();
     }

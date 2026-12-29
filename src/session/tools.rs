@@ -299,6 +299,7 @@ pub struct Tools {
     pub download_folder: Option<String>,
     pub receiver_name: Option<String>,
     pub receiver_note: String,
+    pub receiver_loading: bool,
     pub clips: Vec<Clip>,
     pub received: Option<ReceivedFile>,
     pub share_note: String,
@@ -1137,12 +1138,14 @@ async fn read_receiver_name(pid: Option<u32>) -> Option<String> {
 }
 
 async fn read_receiver(pid: Option<u32>, tx: &watch::Sender<Cache>) {
+    tx.send_modify(|c| c.tools.receiver_loading = true);
     let (scope, folder, name) = tokio::join!(
         read_field(pid, DISCOVERY_STATUS, "status"),
         read_field(pid, DOWNLOAD_FOLDER, "downloadFolder"),
         read_receiver_name(pid)
     );
     tx.send_modify(|c| {
+        c.tools.receiver_loading = false;
         c.tools.receive_scope = scope.ok().and_then(|v| ReceiveScope::parse(&v));
         c.tools.download_folder = folder
             .ok()
@@ -1290,11 +1293,8 @@ async fn request_list(pid: u32, tx: &watch::Sender<Cache>) {
     }
 }
 pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Request) {
-    if !matches!(
-        req,
-        Request::Clipboard | Request::Copy(_) | Request::Paste(..) | Request::DeleteClip(_)
-    ) && tx.borrow().tools.clip_open
-    {
+    // Receiver settings run in a separate window; only tray navigation closes clipboard history.
+    if matches!(req, Request::Share | Request::Close) && tx.borrow().tools.clip_open {
         tx.send_modify(|c| {
             c.tools.clip_open = false;
             c.tools.clips.clear();
@@ -1308,7 +1308,7 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
     }
     match req {
         Request::Receiver(open) => {
-            tx.send_modify(|c| {
+            tx.send_if_modified(|c| {
                 let t = &mut c.tools;
                 t.receiver_open = open;
                 if !open && !t.share_open {
@@ -1317,6 +1317,7 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
                     t.receiver_name = None;
                     t.receiver_note.clear();
                 }
+                !open
             });
             if open {
                 read_receiver(pid, tx).await;
@@ -2397,6 +2398,35 @@ mod tests {
         }
         assert!(calls("smartshare.midrop.setDeviceName").is_empty());
     }
+    #[tokio::test]
+    async fn unavailable_receiver_name_finishes_refresh_and_can_retry() {
+        let tx = context();
+        RECEIVER.with_borrow_mut(String::clear);
+        handle(Some(7), &tx, Request::Receiver(true)).await;
+        assert!(!tx.borrow().tools.receiver_loading);
+        assert!(tx.borrow().tools.receiver_note.contains("暂不可用"));
+        RECEIVER.with_borrow_mut(|name| *name = "电脑".into());
+        handle(Some(7), &tx, Request::Receiver(true)).await;
+        let c = tx.borrow();
+        assert!(!c.tools.receiver_loading && c.tools.receiver_note.is_empty());
+        assert_eq!(c.tools.receiver_name.as_deref(), Some("电脑"));
+    }
+
+    #[tokio::test]
+    async fn receiver_refresh_does_not_close_the_tray_clipboard() {
+        let tx = context();
+        handle(Some(7), &tx, Request::Clipboard).await;
+        assert!(tx.borrow().tools.clip_open);
+        for open in [true, true, false] {
+            handle(Some(7), &tx, Request::Receiver(open)).await;
+            assert!(tx.borrow().tools.clip_open);
+            assert!(!tx.borrow().tools.receiver_loading);
+        }
+        assert_eq!(calls(SHOW), vec![json!({"open":true})]);
+        handle(Some(7), &tx, Request::Close).await;
+        assert_eq!(calls(SHOW).last(), Some(&json!({"open":false})));
+    }
+
     #[tokio::test]
     async fn receiver_window_survives_tray_close() {
         let tx = context();
