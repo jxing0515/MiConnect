@@ -235,6 +235,7 @@ fn mock_setup() -> Setup {
             mode: Mode::Fresh,
             account: Account::Missing,
             store_blocked: false,
+            blocked_services: vec![],
             registered: 0,
             ready: false,
             root: None,
@@ -620,6 +621,14 @@ impl Render for Setup {
                 "外部运行时包含应用宝组件或无法检查",
                 "已暂停启动，避免拉起应用宝。请先通过原管理程序移除该运行时，再安装 MiConnect 自管运行时。",
             ),
+            Mode::External if !self.state.blocked_services.is_empty() => (
+                "外部运行时服务不可用",
+                "请通过原管理程序检查服务配置，恢复后点击“检查运行时”。MiConnect 不会修改外部服务。",
+            ),
+            Mode::Owned if !self.state.blocked_services.is_empty() => (
+                "自管运行时服务不可用",
+                "请先核对服务启动配置和访问权限，恢复后点击“检查运行时”。MiConnect 不会自动启用被禁用的服务。",
+            ),
             Mode::External if self.state.ready => (
                 "正在使用已有运行时",
                 "当前服务由其他软件管理。可直接双击程序使用，维护工具不会覆盖或卸载它们。",
@@ -670,6 +679,12 @@ impl Render for Setup {
                     )
                     .when_some(self.state.root, |d, path| {
                         d.child(div().text_size(px(12.)).opacity(0.8).child(path))
+                    })
+                    .when(!self.state.blocked_services.is_empty(), |d| {
+                        d.child(format!(
+                            "服务已禁用、启动类型异常或无法读取：{}",
+                            self.state.blocked_services.join("、")
+                        ))
                     })
                     .child(hint),
             );

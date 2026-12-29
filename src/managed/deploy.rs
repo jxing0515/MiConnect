@@ -152,6 +152,7 @@ pub struct State {
     pub mode: Mode,
     pub account: Account,
     pub store_blocked: bool,
+    pub blocked_services: Vec<&'static str>,
     pub registered: usize,
     pub ready: bool,
     pub root: Option<&'static str>,
@@ -291,13 +292,57 @@ fn classify(paths: &[Option<String>], marker: bool, occupied: bool) -> Mode {
     }
 }
 
+fn service_registrations(
+    mut read: impl FnMut(&str) -> Option<(String, Option<u32>)>,
+) -> ([Option<String>; SPECS.len()], Vec<&'static str>) {
+    let mut blocked = Vec::new();
+    let paths = SPECS.map(|s| {
+        let (path, start) = read(s.name)?;
+        if !matches!(start, Some(2 | 3)) {
+            blocked.push(s.name);
+        }
+        Some(path)
+    });
+    (paths, blocked)
+}
+
+#[test]
+fn disabled_services_block_launch_without_changing_runtime_ownership() {
+    for (root, owned, mode) in [
+        (ROOTS[0], true, Mode::Owned),
+        (ROOTS[1], false, Mode::External),
+    ] {
+        for start in [None, Some(4), Some(0), Some(2), Some(3)] {
+            let (paths, blocked) = service_registrations(|name| {
+                let spec = SPECS.iter().find(|s| s.name == name).unwrap();
+                Some((
+                    expected_image_path(root, spec),
+                    if name == "MAFSvr" { start } else { Some(3) },
+                ))
+            });
+            assert_eq!(classify(&paths, owned, owned), mode);
+            if matches!(start, Some(2 | 3)) {
+                assert!(blocked.is_empty());
+            } else {
+                assert_eq!(blocked, ["MAFSvr"]);
+            }
+        }
+    }
+    let (paths, blocked) = service_registrations(|_| None);
+    assert_eq!(classify(&paths, false, false), Mode::Fresh);
+    assert!(blocked.is_empty());
+}
+
 pub fn inspect() -> State {
     let hive = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let paths = SPECS.map(|s| {
-        match hive.open_subkey(format!(r"SYSTEM\CurrentControlSet\Services\{}", s.name)) {
-            Ok(k) => Some(k.get_value::<String, _>("ImagePath").unwrap_or_default()),
+    let (paths, blocked_services) = service_registrations(|name| {
+        match hive.open_subkey(format!(r"SYSTEM\CurrentControlSet\Services\{name}")) {
+            Ok(k) => Some((
+                k.get_value::<String, _>("ImagePath").unwrap_or_default(),
+                k.get_value::<u32, _>("Start").ok(),
+            )),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(_) => Some(String::new()),
+            Err(_) => Some((String::new(), None)),
         }
     });
     let local = Path::new(ROOTS[0]);
@@ -315,6 +360,7 @@ pub fn inspect() -> State {
     let store_blocked = root.is_some_and(|r| check_runtime(Path::new(r)).is_err());
     let account = account_state(mode);
     let ready = !store_blocked
+        && blocked_services.is_empty()
         && (mode != Mode::Owned || matches!(account, Account::Managed | Account::External))
         && registered == SPECS.len()
         && root.is_some_and(|r| {
@@ -327,6 +373,7 @@ pub fn inspect() -> State {
         mode,
         account,
         store_blocked,
+        blocked_services,
         registered,
         ready,
         root,
