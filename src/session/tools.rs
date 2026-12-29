@@ -584,6 +584,13 @@ impl Tools {
         !item.expired() && self.incoming.contains(item)
     }
 
+    pub fn can_use_clip(&self, clip: &Clip) -> bool {
+        self.clip_open
+            && !self.clipboard_dirty
+            && self.pending.is_none()
+            && self.clips.contains(clip)
+    }
+
     pub fn transfers_busy(&self) -> bool {
         self.preparing_send
             || self.active_transfers
@@ -900,6 +907,9 @@ impl Tools {
             return true;
         }
         if m == "smartshare.relayBox.event.clipboardSync.thumbnailDataList" {
+            if self.clipboard_dirty {
+                return false;
+            }
             self.clips = clips(p);
             self.pending = None;
             self.clip_note = if self.clips.is_empty() {
@@ -1281,6 +1291,7 @@ async fn request_list(pid: u32, tx: &watch::Sender<Cache>) {
     tx.send_modify(|c| {
         let t = &mut c.tools;
         t.clip_open = true;
+        t.clipboard_dirty = false;
         t.clips.clear();
         t.pending = Some(Instant::now());
         t.clip_note = "正在读取剪贴板…".into();
@@ -1614,28 +1625,36 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
                 tx.send_modify(|c| c.tools.clip_note = "请退出其他前端后使用 --own 模式".into())
             }
         }
-        Request::DeleteClip(clip) => {
+        Request::DeleteClip(ref clip) | Request::Copy(ref clip) => {
             let Some(pid) = pid else { return };
-            let valid = {
-                let c = tx.borrow();
-                c.tools.clip_open && c.tools.pending.is_none() && c.tools.clips.contains(&clip)
+            let delete = matches!(req, Request::DeleteClip(_));
+            let method = if delete {
+                "smartshare.relayBox.clipboardSync.deleteListItem"
+            } else {
+                "smartshare.relayBox.clipboardSync.startCopy"
             };
-            let note = if !valid {
+            let valid = || tx.borrow().tools.can_use_clip(clip);
+            let note = if !valid() {
                 "记录已变化，请重新选择"
             } else {
                 let args = json!({"seqId":clip.seq,"seq_id":clip.seq,"deviceId":clip.device,"device_id":clip.device});
-                if rpc(
+                match guarded_call(
+                    Devices,
                     Some(pid),
-                    "smartshare.relayBox.clipboardSync.deleteListItem",
+                    method,
                     args,
+                    Duration::from_secs(8),
+                    valid,
                 )
                 .await
-                .is_ok()
                 {
-                    tx.send_modify(|c| c.tools.clips.retain(|row| row != &clip));
-                    "已请求删除记录"
-                } else {
-                    "删除请求未确认，请刷新核对"
+                    Ok(_) if delete => {
+                        tx.send_modify(|c| c.tools.clips.retain(|row| row != clip));
+                        "已请求删除记录"
+                    }
+                    Ok(_) => "已请求复制，请检查本机剪贴板",
+                    Err(_) if delete => "删除请求未确认，请刷新核对",
+                    Err(_) => "复制请求未确认，请检查源设备",
                 }
             };
             tx.send_modify(|c| c.tools.clip_note = note.into());
@@ -1644,11 +1663,7 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
             let Some(pid) = pid else { return };
             let valid = || {
                 let c = tx.borrow();
-                c.tools.clip_open
-                    && !c.tools.clipboard_dirty
-                    && c.tools.pending.is_none()
-                    && c.tools.clips.contains(&clip)
-                    && target.ready(confirmed)
+                c.tools.can_use_clip(&clip) && target.ready(confirmed)
             };
             if !valid() {
                 return;
@@ -1674,31 +1689,6 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
                 t.share_note = "已移除本次记录，文件未删除".into();
             }
         }),
-        Request::Copy(clip) => {
-            let Some(pid) = pid else { return };
-            let valid = {
-                let c = tx.borrow();
-                c.tools.clip_open && c.tools.pending.is_none() && c.tools.clips.contains(&clip)
-            };
-            let note = if !valid {
-                "记录已变化，请重新选择"
-            } else {
-                let args = json!({"seqId":clip.seq,"seq_id":clip.seq,"deviceId":clip.device,"device_id":clip.device});
-                if rpc(
-                    Some(pid),
-                    "smartshare.relayBox.clipboardSync.startCopy",
-                    args,
-                )
-                .await
-                .is_ok()
-                {
-                    "已请求复制，请检查本机剪贴板"
-                } else {
-                    "复制请求未确认，请检查源设备"
-                }
-            };
-            tx.send_modify(|c| c.tools.clip_note = note.into());
-        }
         Request::DismissUnsent(files) => tx.send_modify(|c| {
             if c.tools
                 .unsent
@@ -1911,7 +1901,6 @@ async fn tick(pid: Option<u32>, tx: &watch::Sender<Cache>) {
     }
     tx.send_modify(|c| {
         c.tools.dirty = false;
-        c.tools.clipboard_dirty = false;
         if expired {
             c.tools.pending = None;
             c.tools.clip_note = "等待超时，请刷新".into()
@@ -2558,6 +2547,30 @@ mod tests {
         handle(Some(7), &tx, Request::Share).await;
         assert!(tx.borrow().tools.incoming.is_empty());
     }
+    #[tokio::test]
+    async fn clipboard_late_snapshot_cannot_enable_copy_or_delete_during_sync() {
+        let tx = context();
+        handle(Some(9), &tx, Request::Clipboard).await;
+        let event = "smartshare.relayBox.event.clipboardSync.thumbnailDataList";
+        let data = json!({"list":[{"seqId":5,"deviceId":"a","thumbnailData":[{"dataType":3,"transferData":"sample"}]}]});
+        simulate(&tx, event, data.clone());
+        let item = tx.borrow().tools.clips[0].clone();
+        simulate(&tx, CLIP, json!({"event_type":"data_sync_notify"}));
+        simulate(&tx, event, data.clone());
+        assert!(tx.borrow().tools.clips.is_empty());
+        handle(Some(9), &tx, Request::Copy(item.clone())).await;
+        handle(Some(9), &tx, Request::DeleteClip(item.clone())).await;
+        assert!(calls("smartshare.relayBox.clipboardSync.startCopy").is_empty());
+        assert!(calls("smartshare.relayBox.clipboardSync.deleteListItem").is_empty());
+        tick(Some(9), &tx).await;
+        simulate(&tx, event, data);
+        handle(Some(9), &tx, Request::Copy(item)).await;
+        assert_eq!(
+            calls("smartshare.relayBox.clipboardSync.startCopy").len(),
+            1
+        );
+    }
+
     #[tokio::test]
     async fn clipboard_lifetime_and_stale_click() {
         let tx = context();

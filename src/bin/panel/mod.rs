@@ -995,77 +995,111 @@ impl Panel {
                     list = list.child(row);
                 }
             }
-        } else if let (Some(item), Some(target)) = (&self.selection.clip_paste, &self.paste_target)
+        } else if let Some(item) = self
+            .selection
+            .clip_paste
+            .clone()
+            .or_else(|| self.selection.clip_delete.clone())
         {
+            let paste = self.selection.clip_paste.is_some();
+            let target = self.paste_target.clone();
+            let current = t.can_use_clip(&item) && (!paste || target.is_some());
+            let question = if !current {
+                "记录或目标已变化，请返回重新选择。".into()
+            } else if let Some(window) = target.as_ref().filter(|_| paste) {
+                format!(
+                    "粘贴到「{}」的当前输入位置？请核对窗口和光标。",
+                    window.title()
+                )
+            } else {
+                "从原设备的剪贴板历史中删除这条记录？".into()
+            };
             list = list
-                .child(note(format!(
-                    "将「{}」粘贴至以下窗口当前输入位置？请确认光标和目标内容。",
-                    item.preview
+                .child(fluent::card(self.dark).p_3().child(fluent::identity(
+                    "\u{e77f}",
+                    item.source.clone(),
+                    item.preview.clone(),
+                    self.dark,
                 )))
-                .child(div().child(target.title().to_owned()))
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(button("返回").id("paste-back").on_click(cx.listener(
-                            |p, _, _, cx| {
+                .child(note(question));
+            if current && t.clip_note == ANSWER_RETRY {
+                list = list.child(note(ANSWER_RETRY));
+            }
+            footer = Some(
+                div()
+                    .flex_none()
+                    .flex()
+                    .gap_2()
+                    .justify_end()
+                    .pt_3()
+                    .child(
+                        button("返回")
+                            .id("clip-back")
+                            .on_click(cx.listener(|p, _, _, cx| {
                                 p.selection.clip_paste = None;
-                                cx.notify();
-                            },
-                        )))
-                        .child(button("确认粘贴").id("paste-confirm").on_click(cx.listener(
-                            |p, _, _, cx| {
-                                let Some(item) = p.selection.clip_paste.take() else {
-                                    return;
-                                };
-                                if !p.view.tools.clips.contains(&item) {
-                                    p.view.tools.clip_note = "记录已变化，请重新选择".into();
-                                } else if let Some(target) =
-                                    p.paste_target.clone().filter(|t| t.activate())
-                                {
-                                    let _ = p.cmd.try_send(Action::Tool(Request::Paste(
-                                        item,
-                                        target,
-                                        Instant::now(),
-                                    )));
-                                    let _ = p.tx.try_send(Msg::Close);
-                                } else {
-                                    p.view.tools.clip_note =
-                                        "目标窗口已变化或无法激活，未粘贴".into();
+                                p.selection.clip_delete = None;
+                                if p.view.tools.clip_note == ANSWER_RETRY {
+                                    p.view.tools.clip_note.clear();
                                 }
                                 cx.notify();
-                            },
-                        ))),
-                );
-        } else if let Some(item) = self.selection.clip_delete.clone() {
-            list = list
-                .child(note(format!(
-                    "确认从原设备剪贴板历史删除「{}」？",
-                    item.preview
-                )))
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .flex_none()
-                        .child(button("返回").id("clip-delete-no").on_click(cx.listener(
-                            |p, _, _, cx| {
-                                p.selection.clip_delete = None;
-                                cx.notify();
-                            },
-                        )))
-                        .child(
-                            button("确认删除")
-                                .id("clip-delete-yes")
-                                .on_click(cx.listener(move |p, _, _, cx| {
-                                    if let Some(clip) = p.selection.clip_delete.take() {
-                                        let _ =
-                                            p.cmd.try_send(Action::Tool(Request::DeleteClip(clip)));
-                                        cx.notify();
+                            })),
+                    )
+                    .when(current, |row| {
+                        row.child(
+                            button(if paste {
+                                "确认粘贴"
+                            } else {
+                                "确认删除"
+                            })
+                            .id("clip-confirm")
+                            .on_click(cx.listener(
+                                move |p, _, _, cx| {
+                                    let selected = if paste {
+                                        &mut p.selection.clip_paste
+                                    } else {
+                                        &mut p.selection.clip_delete
+                                    };
+                                    let tools = &mut p.view.tools;
+                                    if selected.as_ref() != Some(&item)
+                                        || !tools.can_use_clip(&item)
+                                    {
+                                        return;
                                     }
-                                })),
-                        ),
-                );
+                                    if p.cmd.is_closed() {
+                                        tools.clip_note = ANSWER_RETRY.into();
+                                        cx.notify();
+                                        return;
+                                    }
+                                    let request = if paste {
+                                        let Some(window) = target.as_ref().filter(|w| {
+                                            p.paste_target.as_ref() == Some(*w) && w.activate()
+                                        }) else {
+                                            *selected = None;
+                                            tools.clip_note =
+                                                "目标窗口已变化或无法激活，未粘贴".into();
+                                            cx.notify();
+                                            return;
+                                        };
+                                        Request::Paste(item.clone(), window.clone(), Instant::now())
+                                    } else {
+                                        Request::DeleteClip(item.clone())
+                                    };
+                                    if p.cmd.try_send(Action::Tool(request)).is_ok() {
+                                        *selected = None;
+                                        if paste {
+                                            let _ = p.tx.try_send(Msg::Close);
+                                        } else {
+                                            tools.clip_note = "正在请求删除…".into();
+                                        }
+                                    } else {
+                                        tools.clip_note = ANSWER_RETRY.into();
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                    }),
+            );
         } else {
             if t.clips.is_empty() {
                 list = list.child(
@@ -1133,11 +1167,19 @@ impl Panel {
                                         .child(div().truncate().child(item.preview.clone()))
                                         .child(note("点击内容复制到本机"))
                                         .on_click(cx.listener(move |p, _, _, cx| {
-                                            if p.view.tools.clips.contains(&entry) {
-                                                let _ = p.cmd.try_send(Action::Tool(
-                                                    Request::Copy(entry.clone()),
-                                                ));
-                                                p.view.tools.clip_note = "已请求复制…".into();
+                                            if p.view.tools.can_use_clip(&entry) {
+                                                p.view.tools.clip_note = if p
+                                                    .cmd
+                                                    .try_send(Action::Tool(Request::Copy(
+                                                        entry.clone(),
+                                                    )))
+                                                    .is_ok()
+                                                {
+                                                    "已请求复制…"
+                                                } else {
+                                                    "复制请求未提交，请重试。"
+                                                }
+                                                .into();
                                                 cx.notify();
                                             }
                                         })),
@@ -1155,6 +1197,10 @@ impl Panel {
                                 .when(self.paste_target.is_some(), |row| {
                                     row.child(button("粘贴").id(("clip-paste", i)).on_click(
                                         cx.listener(move |p, _, _, cx| {
+                                            if !p.view.tools.can_use_clip(&paste) {
+                                                return;
+                                            }
+                                            p.selection.clip_delete = None;
                                             p.selection.clip_paste = Some(paste.clone());
                                             cx.notify();
                                         }),
@@ -1162,6 +1208,10 @@ impl Panel {
                                 })
                                 .child(button("删除").id(("clip-delete", i)).on_click(
                                     cx.listener(move |p, _, _, cx| {
+                                        if !p.view.tools.can_use_clip(&remove) {
+                                            return;
+                                        }
+                                        p.selection.clip_paste = None;
                                         p.selection.clip_delete = Some(remove.clone());
                                         cx.notify();
                                     }),
