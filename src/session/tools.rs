@@ -113,6 +113,13 @@ struct StagedArchive {
 }
 
 impl TransferId {
+    fn matches_progress(&self, key: &Self) -> bool {
+        self.device == key.device
+            && self.task == key.task
+            && key.direction.is_none_or(|v| Some(v) == self.direction)
+            && key.nonce.is_none_or(|v| Some(v) == self.nonce)
+    }
+
     fn parse(status: &Value) -> Option<Self> {
         let device = text(&status["deviceId"])?.parse::<u32>().ok()?.to_string();
         let task = text(&status["taskId"])?.parse::<i32>().ok()?;
@@ -135,6 +142,7 @@ impl TransferId {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransferTask {
     id: Option<TransferId>,
+    peers: std::sync::Arc<[TransferId]>,
     pub label: String,
     pub progress: Option<(u64, u64)>,
     pub active: bool,
@@ -143,6 +151,17 @@ pub struct TransferTask {
 }
 
 impl TransferTask {
+    fn owns_progress(&self, key: &TransferId) -> bool {
+        self.active
+            && self.id.as_ref().is_some_and(|id| id.matches_progress(key))
+            && self
+                .peers
+                .iter()
+                .filter(|id| id.matches_progress(key))
+                .nth(1)
+                .is_none()
+    }
+
     pub fn removable(&self) -> bool {
         self.finished && self.id.is_some()
     }
@@ -241,6 +260,7 @@ pub struct Tools {
     pub unsent: Option<std::sync::Arc<[PathBuf]>>,
     pub preparing_send: bool,
     active_transfers: bool,
+    check_idle_after: Option<Instant>,
     pub receive_scope: Option<ReceiveScope>,
     pub download_folder: Option<String>,
     pub receiver_name: Option<String>,
@@ -255,7 +275,6 @@ pub struct Tools {
     pub(super) dirty: bool,
     near_revision: u64,
     discovery_retry: Option<(Instant, u8)>,
-    progress_revision: u64,
     pub(super) clipboard_dirty: bool,
     pending: Option<Instant>,
     seen_requests: Vec<Incoming>,
@@ -450,11 +469,13 @@ fn task_rows(status: &Value, progress: &Value) -> Vec<TransferTask> {
         "已拒绝",
         "完成",
     ];
-    let rows = status["statuses"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|s| s["event"] != "taskArrived");
+    let all = status["statuses"].as_array().into_iter().flatten();
+    let peers: std::sync::Arc<[TransferId]> = all
+        .clone()
+        .filter(|s| task_state(s) <= 5)
+        .filter_map(TransferId::parse)
+        .collect();
+    let rows = all.filter(|s| s["event"] != "taskArrived");
     rows.clone()
         .filter(|s| task_state(s) <= 5)
         .chain(rows.filter(|s| task_state(s) > 5))
@@ -474,37 +495,41 @@ fn task_rows(status: &Value, progress: &Value) -> Vec<TransferTask> {
                 row.push_str(&format!(" · 任务 {}", id.task));
             }
             let active = active_task(state, id.as_ref());
-            let progress = if state <= 5 {
-                progress["progresses"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|p| {
-                        id.as_ref().is_some_and(|id| {
-                            TransferId::parse(p)
-                                .is_some_and(|key| key.device == id.device && key.task == id.task)
-                        })
-                    })
-                    .and_then(|p| {
-                        let n = p["currentProgress"].as_u64()?;
-                        let total = p["totalProgress"].as_u64()?;
-                        (total > 0).then_some((n.min(total), total))
-                    })
-            } else {
-                None
-            };
-            TransferTask {
+            let mut task = TransferTask {
                 id,
+                peers: peers.clone(),
                 label: row,
-                progress,
+                progress: None,
                 active,
                 finished: (6..=12).contains(&state),
                 cancelling: false,
+            };
+            if active {
+                let mut matches = progress["progresses"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|p| TransferId::parse(p).is_some_and(|key| task.owns_progress(&key)));
+                if let Some(p) = matches.next()
+                    && matches.next().is_none()
+                    && let (Some(n), Some(total)) =
+                        (p["currentProgress"].as_u64(), p["totalProgress"].as_u64())
+                    && total > 0
+                {
+                    task.progress = Some((n.min(total), total));
+                }
             }
+            task
         })
         .collect()
 }
 impl Tools {
+    fn await_transfer_status(&mut self) {
+        // A submission can precede its first status row by several polling cycles.
+        self.active_transfers = true;
+        self.check_idle_after = Some(Instant::now() + Duration::from_secs(5));
+    }
+
     pub fn transfers_busy(&self) -> bool {
         self.preparing_send
             || self.active_transfers
@@ -645,18 +670,7 @@ impl Tools {
             )
             && total > 0
         {
-            let mut rows = self.tasks.iter_mut().filter(|t| {
-                t.active
-                    && t.id.as_ref().is_some_and(|id| {
-                        id.device == key.device
-                            && id.task == key.task
-                            && key.direction.is_none_or(|v| Some(v) == id.direction)
-                            && key.nonce.is_none_or(|v| Some(v) == id.nonce)
-                    })
-            });
-            if let Some(row) = rows.next()
-                && rows.next().is_none()
-            {
+            if let Some(row) = self.tasks.iter_mut().find(|t| t.owns_progress(&key)) {
                 if row
                     .progress
                     .is_some_and(|(n, size)| size == total && current < n)
@@ -664,7 +678,6 @@ impl Tools {
                     return false;
                 }
                 row.progress = Some((current.min(total), total));
-                self.progress_revision = self.progress_revision.wrapping_add(1);
                 return true;
             }
         }
@@ -734,7 +747,8 @@ impl Tools {
                 {
                     entry.task = Some(task);
                 }
-                return false;
+                self.await_transfer_status();
+                return true;
             }
             let index = self.staged.iter().rposition(|a| {
                 a.task.is_none()
@@ -804,7 +818,9 @@ impl Tools {
                 && !m.ends_with("taskSucceeded")
                 && !m.ends_with("taskFailed")
                 && state.is_none_or(|s| s <= 5);
-            self.active_transfers |= started;
+            if started || m.ends_with("taskCreated") {
+                self.await_transfer_status();
+            }
             return changed || started;
         }
         if self.share_open && m.starts_with("smartshare.midrop.event.") {
@@ -912,7 +928,7 @@ fn payload(to: &Target, paths: &[PathBuf]) -> Result<Value> {
     Ok(json!({"deviceId":to.id.to_string(),"files":paths,"selectedParentDir":parent,"type":3}))
 }
 async fn fetch_tasks(pid: Option<u32>, tx: &watch::Sender<Cache>) {
-    let progress_revision = tx.borrow().tools.progress_revision;
+    let requested = Instant::now();
     let revision = tx.borrow().tools.incoming_revision;
     let status = rpc(pid, STATUS, json!({})).await.and_then(|v| {
         ensure!(v["statuses"].is_array(), "missing tasks");
@@ -938,7 +954,7 @@ async fn fetch_tasks(pid: Option<u32>, tx: &watch::Sender<Cache>) {
             return;
         };
         if revision == t.incoming_revision {
-            t.active_transfers = active;
+            t.active_transfers = active || t.check_idle_after.is_some_and(|at| requested < at);
             t.reconcile_incoming(&status);
         } else {
             t.active_transfers |= active;
@@ -1005,9 +1021,7 @@ async fn fetch_tasks(pid: Option<u32>, tx: &watch::Sender<Cache>) {
             };
         }
         for task in &mut tasks {
-            if progress_revision != t.progress_revision
-                && task.active
-                && task.id.is_some()
+            if task.id.as_ref().is_some_and(|id| task.owns_progress(id))
                 && let Some(previous) = t.tasks.iter().find(|old| old.id == task.id && old.active)
                 && let Some(progress) = previous.progress
                 && task
@@ -1259,7 +1273,9 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
             tx.send_modify(|c| {
                 current = c.tools.remove_incoming(|q| q == &item)
                     && item.received.elapsed() < Duration::from_secs(120);
-                c.tools.active_transfers |= current && accept;
+                if current && accept {
+                    c.tools.await_transfer_status();
+                }
             });
             let method = if accept {
                 "smartshare.midrop.receiveTask"
@@ -1666,8 +1682,9 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
             };
             tx.send_modify(|c| {
                 c.tools.preparing_send = false;
-                c.tools.active_transfers |= submitted;
-                if !submitted && !original.is_empty() {
+                if submitted {
+                    c.tools.await_transfer_status();
+                } else if !original.is_empty() {
                     c.tools.unsent = Some(original.into());
                 }
                 c.tools.share_note = note.into();
@@ -1925,12 +1942,31 @@ mod tests {
         assert_eq!(req["deviceId"], "123");
         assert_eq!(req["files"], json!([file]));
         assert_eq!(req["type"], 3);
+        assert!(tx.borrow().tools.transfers_busy());
         target.name = "changed".into();
         handle(None, &tx, Request::Send(target, vec![file.clone()])).await;
         assert_eq!(calls(method).len(), 1);
         let failed = tx.borrow().tools.unsent.clone().unwrap();
         assert_eq!(&*failed, &[file]);
+        assert!(tx.borrow().tools.transfers_busy());
+        handle(None, &tx, Request::Close).await;
+        tick(None, &tx).await;
+        assert!(tx.borrow().tools.transfers_busy());
+        // Simulate a delayed status read after the submission window.
+        tx.send_modify(|c| c.tools.check_idle_after = Some(Instant::now()));
+        TASK_STATUS.with_borrow_mut(|v| *v = Some(json!({})));
+        tick(None, &tx).await;
+        assert!(tx.borrow().tools.transfers_busy());
+        TASK_STATUS.with_borrow_mut(|v| *v = None);
+        tick(None, &tx).await;
         assert!(!tx.borrow().tools.transfers_busy());
+        simulate(
+            &tx,
+            "smartshare.midrop.event.createSendTaskResult",
+            json!({"deviceId":123,"taskId":7,"result":0}),
+        );
+        tick(None, &tx).await;
+        assert!(tx.borrow().tools.transfers_busy());
         handle(None, &tx, Request::DismissUnsent(failed)).await;
         assert!(tx.borrow().tools.unsent.is_none());
         assert_eq!(calls(method).len(), 1);
@@ -1962,6 +1998,31 @@ mod tests {
         assert_eq!(rows[0].percent(), Some(40));
         assert!(rows[1].label.ends_with("完成"));
     }
+    #[tokio::test]
+    async fn progress_requires_unique_identity_even_beyond_visible_rows() {
+        let tx = context();
+        let mut rows =
+            vec![json!({"deviceId":3,"taskId":8,"state":5,"type":0,"task":{"nounce":11}})];
+        rows.resize(30, json!({"state":5}));
+        rows.push(json!({"deviceId":3,"taskId":8,"state":4,"type":1,"task":{"nounce":12}}));
+        let status = json!({"statuses":rows});
+        let mut p = json!({"deviceId":3,"taskId":8,"currentProgress":4,"totalProgress":10});
+        assert_eq!(
+            task_rows(&status, &json!({"progresses":[p]}))[0].percent(),
+            None
+        );
+        TASK_STATUS.with_borrow_mut(|v| *v = Some(status));
+        handle(Some(7), &tx, Request::Share).await;
+        let event = "smartshare.midrop.event.updateProgress";
+        simulate(&tx, event, p.clone());
+        assert_eq!(tx.borrow().tools.tasks[0].percent(), None);
+        p["type"] = json!(0);
+        p["task"] = json!({"nounce":11});
+        simulate(&tx, event, p);
+        fetch_tasks(Some(7), &tx).await;
+        assert_eq!(tx.borrow().tools.tasks[0].percent(), Some(40));
+    }
+
     #[tokio::test]
     async fn changed_request_and_double_accept() {
         let tx = context();

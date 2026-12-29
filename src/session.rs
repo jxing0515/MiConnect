@@ -622,7 +622,7 @@ async fn watch_host(
         if services::managed() {
             let local_idle = {
                 let c = tx.borrow();
-                c.tools.incoming.is_empty() && !c.transfer_inflight && !c.transfer_uncertain
+                !c.tools.transfers_busy() && !c.transfer_inflight && !c.transfer_uncertain
                     && c.controls.idle_for_restore() && c.more.idle()
             };
             *idle = local_idle && inspect_idle(owner).await.unwrap_or(false);
