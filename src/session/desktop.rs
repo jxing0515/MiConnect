@@ -129,7 +129,7 @@ impl View {
             listening,
             cached: c.catalog.as_ref().and_then(|s| s.cached),
             updated: c.catalog.as_ref().map(|s| s.updated),
-            failed,
+            failed: failed || c.failed_catalog_revision == Some(c.catalog_revision),
         }
     }
 }
@@ -169,13 +169,19 @@ pub(super) async fn next_action(ui: Option<&Bridge>) -> Option<Action> {
     }
 }
 pub(super) async fn refresh(pid: Option<u32>, tx: &watch::Sender<Cache>, base: u64) -> Result<()> {
-    let data = rpc(pid, LIST, json!({})).await?;
+    finish_refresh(tx, base, rpc(pid, LIST, json!({})).await)
+}
+fn finish_refresh(tx: &watch::Sender<Cache>, base: u64, data: Result<Value>) -> Result<()> {
     let mut status = Ok(());
-    tx.send_if_modified(|c| match c.update(LIST, &data, base) {
+    tx.send_if_modified(|c| match data.and_then(|v| c.update(LIST, &v, base)) {
         Ok(b) => b,
         Err(e) => {
             status = Err(e);
-            false
+            if base != c.catalog_revision {
+                return false;
+            }
+            c.failed_catalog_revision = Some(base);
+            true
         }
     });
     status
@@ -249,14 +255,13 @@ pub fn backend(
             let mut more_jobs = tokio::task::JoinSet::new();
             more_jobs.spawn(more::monitor_headsets(tx.clone()));
             let more_queue = more::worker(None, tx.clone(), &mut more_jobs);
-            let mut failed = false;
             let mut action = Action::Refresh;
             loop {
                 match action {
                     Action::Exit => break,
                     Action::Refresh => {
                         let base = tx.borrow().catalog_revision;
-                        failed = refresh(None, &tx, base).await.is_err();
+                        let _ = refresh(None, &tx, base).await;
                     }
                     Action::Control(request) => {
                         controls::dispatch(None, &tx, request, &mut hw, &mut links)
@@ -269,7 +274,7 @@ pub fn backend(
                         .map_err(|_| anyhow::anyhow!("more worker stopped"))?,
                 }
                 let next = loop {
-                    ui.publish(&state.borrow_and_update(), false, failed);
+                    ui.publish(&state.borrow_and_update(), false, false);
                     tokio::select! {
                         _=state.changed()=>{},
                         Some(_)=hw.join_next()=>{},
@@ -287,6 +292,28 @@ pub fn backend(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_catalog_stays_stale_until_a_new_catalog_arrives() {
+        let mut c = Cache::default();
+        let data = json!({"devices":[{"deviceId":"phone"}],"devicesAreCached":false});
+        c.update(LIST, &data, 0).unwrap();
+        let tx = watch::channel(c).0;
+        assert!(finish_refresh(&tx, 1, Ok(json!({}))).is_err());
+        tx.send_modify(|c| {
+            c.update(CONNECTION, &json!({"devices":[]}), 0).unwrap();
+        });
+        let v = View::from_cache(&tx.borrow(), true, false);
+        assert!(v.failed && v.devices.len() == 1);
+        tx.send_modify(|c| {
+            c.update(CHANGED, &json!({"devices":[]}), 0).unwrap();
+        });
+        assert!(finish_refresh(&tx, 1, Err(anyhow::anyhow!("late"))).is_err());
+        assert!(!View::from_cache(&tx.borrow(), true, false).failed);
+        assert!(finish_refresh(&tx, 2, Err(anyhow::anyhow!("offline"))).is_err());
+        assert!(View::from_cache(&tx.borrow(), false, false).failed);
+        finish_refresh(&tx, 2, Ok(data)).unwrap();
+        assert!(!View::from_cache(&tx.borrow(), false, false).failed);
+    }
     #[tokio::test]
     async fn dropped_send_is_recoverable_without_replaying_it() {
         let (cmd, commands) = async_channel::unbounded();

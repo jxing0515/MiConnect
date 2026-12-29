@@ -310,18 +310,13 @@ impl Panel {
                 );
         }
         if v.devices.iter().all(|d| d.id.is_empty()) {
+            let empty = "暂无可用设备，请刷新重试";
             strip = strip.child(
                 div()
                     .flex_1()
                     .pl_3()
                     .text_color(t.muted())
-                    .child(if v.failed {
-                        "暂时无法读取设备"
-                    } else if v.updated.is_some() && !self.busy {
-                        "暂无可用设备，请刷新重试"
-                    } else {
-                        "正在查找设备…"
-                    }),
+                    .child(device_notice(v, self.busy, true, empty).unwrap_or(empty)),
             );
         }
         strip = strip.child(
@@ -785,16 +780,17 @@ impl Panel {
                         );
                     }
                 }
-                if count == 0 && v.listening {
-                    body = body.child(if f == Cast {
-                        "暂无支持投屏的平板"
-                    } else {
-                        "暂无可用设备，请检查连接后刷新"
-                    });
+                let empty = if f == Cast {
+                    "暂无支持投屏的平板"
+                } else {
+                    "暂无可用设备，请检查连接后刷新"
+                };
+                if let Some(message) = device_notice(v, self.busy, count == 0, empty) {
+                    body = body.child(note(message));
                 }
             }
         }
-        if !v.listening {
+        if !v.listening && v.updated.is_some() {
             body = body.child(
                 div()
                     .text_size(px(13.))
@@ -827,9 +823,18 @@ impl Panel {
             let (status, tint) = if self.busy {
                 ("正在刷新…", 0x3484ff)
             } else if v.failed {
-                ("连接异常", 0xe38039)
+                (
+                    if v.devices.is_empty() {
+                        "连接异常"
+                    } else {
+                        "刷新失败，显示上次列表"
+                    },
+                    0xe38039,
+                )
             } else if v.stopped > 0 {
                 ("部分服务未运行", 0xe38039)
+            } else if v.cached == Some(true) {
+                ("显示缓存的设备列表", 0x3484ff)
             } else if v.listening {
                 ("互联服务运行中", 0x20b578)
             } else if v.updated.is_some() {

@@ -16,6 +16,48 @@ pub(crate) enum SettingsPage {
 }
 use SettingsPage::*;
 
+fn device_notice(
+    v: &View,
+    busy: bool,
+    empty: bool,
+    fallback: &'static str,
+) -> Option<&'static str> {
+    if busy {
+        Some("正在刷新设备…")
+    } else if v.failed && empty {
+        Some("无法读取设备，请刷新重试")
+    } else if v.failed {
+        Some("刷新失败，显示上次的设备列表")
+    } else if v.updated.is_none() {
+        Some("正在查找设备…")
+    } else if v.cached == Some(true) && empty {
+        Some("缓存中未找到设备，请刷新")
+    } else if v.cached == Some(true) {
+        Some("显示缓存的设备列表")
+    } else {
+        empty.then_some(fallback)
+    }
+}
+
+#[test]
+fn only_fresh_empty_devices_show_the_empty_message() {
+    let mut v = View::default();
+    let notice = |v: &View, empty| device_notice(v, false, empty, "暂无设备");
+    assert_eq!(notice(&v, true), Some("正在查找设备…"));
+    v.updated = Some(std::time::Instant::now());
+    assert_eq!(notice(&v, true), Some("暂无设备"));
+    assert_eq!(notice(&v, false), None);
+    v.cached = Some(true);
+    assert!(notice(&v, true).unwrap().contains("缓存"));
+    v.failed = true;
+    assert!(notice(&v, true).unwrap().contains("无法读取"));
+    assert!(notice(&v, false).unwrap().contains("上次"));
+    assert_eq!(
+        device_notice(&v, true, true, "暂无设备"),
+        Some("正在刷新设备…")
+    );
+}
+
 const NAV: [(SettingsPage, &str, &str); 7] = [
     (Features, "\u{e774}", "互联功能"),
     (Devices, "\u{e772}", "设备管理"),
@@ -221,8 +263,13 @@ impl Panel {
             if !self.view.more.note.is_empty() {
                 list = list.child(note(self.view.more.note.clone()));
             }
-            if self.view.devices.is_empty() {
-                list = list.child(card(self.dark).p_3().child(note("暂无可管理的设备")));
+            if let Some(message) = device_notice(
+                &self.view,
+                false,
+                self.view.devices.is_empty(),
+                "暂无可管理的设备",
+            ) {
+                list = list.child(card(self.dark).p_3().child(note(message)));
             }
             for (i, d) in self.view.devices.iter().enumerate() {
                 let id = d.pin_id.clone();
@@ -296,6 +343,13 @@ impl Panel {
                                 .text_size(px(24.))
                                 .child(heading),
                         )
+                        .when(page == Devices, |h| {
+                            h.child(
+                                button("刷新").id("refresh-devices").on_click(
+                                    cx.listener(|p, _, _, cx| p.settings_page(Devices, cx)),
+                                ),
+                            )
+                        })
                         .when(
                             page == Features && self.selection.more_confirm.is_none(),
                             |h| {

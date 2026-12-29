@@ -188,6 +188,7 @@ struct Cache {
     connections: Option<Snapshot>,
     revision: u64,
     catalog_revision: u64,
+    failed_catalog_revision: Option<u64>,
 }
 #[derive(Clone)]
 struct Snapshot {
@@ -623,7 +624,7 @@ async fn watch_host(
                 Some(_)=link_jobs.join_next()=>{},
                 Some(result)=refreshes.join_next()=>{
                     if let Some(ui)=ui {
-                        ui.publish(&rx.borrow_and_update(),true,!matches!(result,Ok(Ok(()))));
+                        ui.publish(&rx.borrow_and_update(),true,result.is_err());
                     }
                 },
                 _ = heartbeat.tick() => {
