@@ -7,6 +7,8 @@ pub(super) use fluent::SettingsPage;
 mod name_field;
 mod share;
 
+const ANSWER_RETRY: &str = "请求未提交，请重试或返回。";
+
 #[derive(Clone, Copy, PartialEq, Default)]
 pub enum Page {
     #[default]
@@ -392,7 +394,13 @@ impl Panel {
         let share = self.selection.page == Page::Share;
         let receiver = self.settings == Some(SettingsPage::Receive);
         let mut list = div()
-            .id(if share { "share-list" } else { "clips-list" })
+            .id(if share && self.selection.answer.is_some() {
+                "incoming-confirm"
+            } else if share {
+                "share-list"
+            } else {
+                "clips-list"
+            })
             .flex_1()
             .min_h(px(0.))
             .flex()
@@ -407,6 +415,8 @@ impl Panel {
             .justify_between()
             .child(div().font_weight(FontWeight::SEMIBOLD).child(if receiver {
                 "接收选项"
+            } else if share && self.selection.answer.is_some() {
+                "确认文件请求"
             } else if share {
                 "附近设备"
             } else {
@@ -610,41 +620,88 @@ impl Panel {
                 }
             } else if let Some((item, accept)) = &self.selection.answer {
                 let action = if *accept { "接收" } else { "拒绝" };
-                list = list.child(note(format!(
-                    "确认{action}来自 {} 的 {} 个文件？",
-                    item.sender, item.count
-                )));
+                let current = t.can_answer(item);
+                list = list.child(fluent::card(self.dark).flex_none().p_3().child(
+                    fluent::identity(
+                        if *accept { "\u{e896}" } else { "\u{e711}" },
+                        format!("{} · {} 个文件", item.sender, item.count),
+                        if !current {
+                            "请求已失效，请返回查看最新请求。".into()
+                        } else if *accept {
+                            "请确认发送方和文件名，只接收可信文件。".into()
+                        } else {
+                            "拒绝后，发送方需要重新发起传输。".into()
+                        },
+                        self.dark,
+                    ),
+                ));
                 for name in &item.files {
                     list = list.child(note(name.clone()).flex_none())
                 }
                 if item.count as usize > item.files.len() {
-                    list = list.child(note("未列出全部文件名"))
+                    list = list.child(note(format!(
+                        "还有 {} 个文件未列出",
+                        item.count as usize - item.files.len()
+                    )))
                 }
-                list =
-                    list.child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .flex_none()
-                            .child(button("返回").id("no").on_click(cx.listener(|p, _, _, cx| {
-                                p.selection.answer = None;
-                                cx.notify()
-                            })))
-                            .child(button(format!("确认{action}")).id("yes").on_click(
-                                cx.listener(|p, _, _, cx| {
-                                    if let Some((request, accept)) = p.selection.answer.take() {
-                                        let _ = p.cmd.try_send(Action::Tool(Request::Answer(
-                                            request, accept,
-                                        )));
+                if current && t.share_note == ANSWER_RETRY {
+                    list = list.child(note(ANSWER_RETRY));
+                }
+                let expected = (item.clone(), *accept);
+                footer = Some(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .justify_end()
+                        .pt_3()
+                        .flex_none()
+                        .child(button("返回").id("no").on_click(cx.listener(|p, _, _, cx| {
+                            p.selection.answer = None;
+                            if p.view.tools.share_note == ANSWER_RETRY {
+                                p.view.tools.share_note.clear();
+                            }
+                            cx.notify()
+                        })))
+                        .when(current, |row| {
+                            row.child(
+                                button(format!("确认{action}"))
+                                    .id("yes")
+                                    .bg(rgb(0x086bd5))
+                                    .text_color(rgb(0xffffff))
+                                    .on_click(cx.listener(move |p, _, _, cx| {
+                                        let tools = &mut p.view.tools;
+                                        if p.selection.answer.as_ref() != Some(&expected)
+                                            || !tools.can_answer(&expected.0)
+                                        {
+                                            return;
+                                        }
+                                        if p.cmd
+                                            .try_send(Action::Tool(Request::Answer(
+                                                expected.0.clone(),
+                                                expected.1,
+                                            )))
+                                            .is_err()
+                                        {
+                                            tools.share_note = ANSWER_RETRY.into();
+                                        } else {
+                                            tools.incoming.retain(|q| q != &expected.0);
+                                            tools.share_note = format!("正在提交{action}请求…");
+                                            p.selection.answer = None;
+                                        }
                                         cx.notify()
-                                    }
-                                }),
-                            )),
-                    );
+                                    })),
+                            )
+                        }),
+                );
             } else {
                 footer = Some(self.send_bar(cx));
-                list = list.child(self.recipient_list(cx));
+                if !t.preparing_send && !t.share_note.is_empty() {
+                    list = list.child(note(t.share_note.clone()).flex_none())
+                }
                 for (i, item) in t.incoming.iter().enumerate() {
+                    if !t.can_answer(item) {
+                        continue;
+                    }
                     list = list.child(
                         note(format!("{} 发来 {} 个文件", item.sender, item.count)).flex_none(),
                     );
@@ -654,6 +711,9 @@ impl Panel {
                         let incoming = item.clone();
                         options = options.child(button(label).id((id, i)).on_click(cx.listener(
                             move |p, _, _, cx| {
+                                if !p.view.tools.can_answer(&incoming) {
+                                    return;
+                                }
                                 p.selection.answer = Some((incoming.clone(), accept));
                                 cx.notify();
                             },
@@ -661,10 +721,9 @@ impl Panel {
                     }
                     list = list.child(options);
                 }
-                list = list.child(self.payload_card(cx));
-                if !t.preparing_send && !t.share_note.is_empty() {
-                    list = list.child(note(t.share_note.clone()).flex_none())
-                }
+                list = list
+                    .child(self.recipient_list(cx))
+                    .child(self.payload_card(cx));
                 if let Some(received) = t
                     .received
                     .clone()

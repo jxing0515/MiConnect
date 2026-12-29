@@ -20,7 +20,7 @@ async fn guarded_call(
     _: Duration,
     allowed: impl FnOnce() -> bool,
 ) -> Result<Value> {
-    if method == "smartshare.midrop.createSendTask" && FAIL.get() {
+    if FAIL.get() {
         bail!("mock pipe open failure");
     }
     ensure!(allowed(), "mock call cancelled");
@@ -232,6 +232,9 @@ impl ReceiveScope {
     }
 }
 impl Incoming {
+    fn expired(&self) -> bool {
+        self.received.elapsed() >= Duration::from_secs(120)
+    }
     fn same_request(&self, other: &Self) -> bool {
         self.device == other.device
             && self.task == other.task
@@ -574,6 +577,10 @@ impl Tools {
         // A submission can precede its first status row by several polling cycles.
         self.active_transfers = true;
         self.check_idle_after = Some(Instant::now() + Duration::from_secs(5));
+    }
+
+    pub fn can_answer(&self, item: &Incoming) -> bool {
+        !item.expired() && self.incoming.contains(item)
     }
 
     pub fn transfers_busy(&self) -> bool {
@@ -1332,28 +1339,59 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
             t.receiver_note.clear();
         }),
         Request::Answer(item, accept) => {
-            let Some(pid) = pid else { return };
-            let mut current = false;
-            tx.send_modify(|c| {
-                current = c.tools.remove_incoming(|q| q == &item)
-                    && item.received.elapsed() < Duration::from_secs(120);
-                if current && accept {
-                    c.tools.await_transfer_status();
-                }
-            });
+            let Some(pid) = pid else {
+                tx.send_modify(|c| c.tools.share_note = "互传服务未连接，请刷新后重试".into());
+                return;
+            };
+            if !tx.borrow().tools.can_answer(&item) {
+                tx.send_modify(|c| c.tools.share_note = "请求已失效".into());
+                return;
+            }
             let method = if accept {
                 "smartshare.midrop.receiveTask"
             } else {
                 "smartshare.midrop.rejectTask"
             };
-            let note = if !current {
-                "请求已失效"
-            } else {
-                tx.send_if_modified(|c| {
-                    c.transfer_inflight = true;
-                    false
+            let mut attempted = false;
+            let confirmed = guarded_call(
+                Devices,
+                Some(pid),
+                method,
+                item.args(accept),
+                Duration::from_secs(8),
+                || {
+                    tx.send_modify(|c| {
+                        attempted = !item.expired() && c.tools.remove_incoming(|q| q == &item);
+                        if attempted {
+                            c.transfer_inflight = true;
+                            if accept {
+                                c.tools.await_transfer_status();
+                            }
+                            c.tools.share_note = if accept {
+                                "正在请求接收…"
+                            } else {
+                                "正在拒绝请求…"
+                            }
+                            .into();
+                        }
+                    });
+                    attempted
+                },
+            )
+            .await
+            .is_ok();
+            if !attempted {
+                tx.send_modify(|c| {
+                    c.tools.share_note = if c.tools.can_answer(&item) {
+                        "无法连接互传服务，请重试"
+                    } else {
+                        "请求已失效"
+                    }
+                    .into()
                 });
-                let confirmed = rpc(Some(pid), method, item.args(accept)).await.is_ok();
+                return;
+            }
+            let note = {
                 tx.send_if_modified(|c| {
                     c.transfer_inflight = false;
                     c.transfer_uncertain |= !confirmed;
@@ -1855,10 +1893,7 @@ async fn tick(pid: Option<u32>, tx: &watch::Sender<Cache>) {
         false
     });
     cleanup_staged(tx).await;
-    tx.send_if_modified(|c| {
-        c.tools
-            .remove_incoming(|i| i.received.elapsed() >= Duration::from_secs(120))
-    });
+    tx.send_if_modified(|c| c.tools.remove_incoming(Incoming::expired));
     let (share, dirty, clip, expired) = {
         let c = tx.borrow();
         let t = &c.tools;
@@ -2189,6 +2224,36 @@ mod tests {
         simulate(&tx, event, p);
         fetch_tasks(Some(7), &tx).await;
         assert_eq!(tx.borrow().tools.tasks[0].percent(), Some(40));
+    }
+
+    #[tokio::test]
+    async fn answer_connection_failure_keeps_request_for_manual_retry() {
+        for accept in [true, false] {
+            let tx = context();
+            simulate(
+                &tx,
+                "smartshare.midrop.event.taskArrived",
+                json!({"task":{"taskId":18,"deviceId":22,"fileCount":1,"channel":1,"nounce":2}}),
+            );
+            let item = tx.borrow().tools.incoming[0].clone();
+            FAIL.set(true);
+            handle(Some(7), &tx, Request::Answer(item.clone(), accept)).await;
+            assert!(tx.borrow().tools.incoming.contains(&item));
+            assert!(tx.borrow().tools.share_note.contains("重试"));
+            assert!(!tx.borrow().transfer_uncertain);
+            FAIL.set(false);
+            handle(Some(7), &tx, Request::Answer(item, accept)).await;
+            assert!(tx.borrow().tools.incoming.is_empty());
+            assert_eq!(
+                calls(if accept {
+                    "smartshare.midrop.receiveTask"
+                } else {
+                    "smartshare.midrop.rejectTask"
+                })
+                .len(),
+                1
+            );
+        }
     }
 
     #[tokio::test]
