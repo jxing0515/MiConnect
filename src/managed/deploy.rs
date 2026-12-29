@@ -178,20 +178,40 @@ pub(super) fn owns_account() -> Result<bool> {
     record["Account"].as_bool().context("账号组件清单无效")
 }
 
-fn account_state(mode: Mode) -> Account {
-    let key = match RegKey::predef(HKEY_LOCAL_MACHINE)
-        .open_subkey(r"SYSTEM\CurrentControlSet\Services\MiService")
-    {
-        Ok(k) => k,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Account::Missing,
-        Err(_) => return Account::Conflict,
+fn record_start(
+    name: &'static str,
+    start: Option<u32>,
+    blocked: &mut Vec<&'static str>,
+    automatic: &mut Vec<&'static str>,
+) {
+    match start {
+        Some(3) => (),
+        Some(2) => automatic.push(name),
+        _ => blocked.push(name),
+    }
+}
+
+fn account_state(
+    owned: Option<bool>,
+    registration: Option<(String, Option<u32>)>,
+    blocked: &mut Vec<&'static str>,
+    automatic: &mut Vec<&'static str>,
+    is_file: impl FnOnce(&Path) -> bool,
+) -> Account {
+    let Some((image, start)) = registration else {
+        return Account::Missing;
     };
-    let image = key.get_value::<String, _>("ImagePath").unwrap_or_default();
     let path = Path::new(image.trim().trim_matches('"'));
     let ours = image
         .trim()
         .eq_ignore_ascii_case(&expected_image_path(ROOTS[0], &ACCOUNT));
-    if !matches!(key.get_value::<u32, _>("Start"), Ok(2 | 3))
+    if owned != Some(ours) {
+        return Account::Conflict;
+    }
+    if ours {
+        record_start(ACCOUNT.name, start, blocked, automatic);
+    }
+    if !matches!(start, Some(2 | 3))
         || !path.is_absolute()
         || !path
             .file_name()
@@ -199,23 +219,71 @@ fn account_state(mode: Mode) -> Account {
     {
         return Account::Conflict;
     }
-    if mode == Mode::Owned {
-        match owns_account() {
-            Ok(true) if ours => {
-                return if path.is_file() {
-                    Account::Managed
-                } else {
-                    Account::Missing
-                };
-            }
-            Ok(false) if !ours => (),
-            _ => return Account::Conflict,
-        }
+    if ours {
+        return if is_file(path) {
+            Account::Managed
+        } else {
+            Account::Missing
+        };
     }
-    if ours || path.starts_with(ROOTS[0]) || !path.is_file() {
+    if path.starts_with(ROOTS[0]) || !is_file(path) {
         Account::Conflict
     } else {
         Account::External
+    }
+}
+
+#[test]
+fn account_start_rules_only_apply_to_registered_owned_accounts() {
+    let ours = expected_image_path(ROOTS[0], &ACCOUNT);
+    let external = r#""C:\external\MiService.exe""#;
+    for (owned, image, start, exists, expected, blocked, automatic) in [
+        (
+            true,
+            ours.as_str(),
+            Some(2),
+            true,
+            Account::Managed,
+            false,
+            true,
+        ),
+        (true, &ours, Some(2), false, Account::Missing, false, true),
+        (true, &ours, Some(3), false, Account::Missing, false, false),
+        (true, &ours, Some(4), true, Account::Conflict, true, false),
+        (true, &ours, None, true, Account::Conflict, true, false),
+        (
+            false,
+            external,
+            Some(2),
+            true,
+            Account::External,
+            false,
+            false,
+        ),
+        (
+            false,
+            external,
+            Some(4),
+            true,
+            Account::Conflict,
+            false,
+            false,
+        ),
+        (false, &ours, Some(2), true, Account::Conflict, false, false),
+    ] {
+        let (mut bad, mut auto) = (vec![], vec![]);
+        assert_eq!(
+            account_state(
+                Some(owned),
+                Some((image.into(), start)),
+                &mut bad,
+                &mut auto,
+                |_| exists
+            ),
+            expected
+        );
+        assert_eq!(bad.contains(&ACCOUNT.name), blocked);
+        assert_eq!(auto.contains(&ACCOUNT.name), automatic);
     }
 }
 
@@ -304,11 +372,7 @@ fn service_registrations(
     let mut automatic = Vec::new();
     let paths = SPECS.map(|s| {
         let (path, start) = read(s.name)?;
-        match start {
-            Some(3) => (),
-            Some(2) => automatic.push(s.name),
-            _ => blocked.push(s.name),
-        }
+        record_start(s.name, start, &mut blocked, &mut automatic);
         Some(path)
     });
     (paths, blocked, automatic)
@@ -345,16 +409,16 @@ fn disabled_services_block_launch_without_changing_runtime_ownership() {
 
 pub fn inspect() -> State {
     let hive = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let (paths, blocked_services, automatic_services) = service_registrations(|name| {
-        match hive.open_subkey(format!(r"SYSTEM\CurrentControlSet\Services\{name}")) {
+    let read =
+        |name: &str| match hive.open_subkey(format!(r"SYSTEM\CurrentControlSet\Services\{name}")) {
             Ok(k) => Some((
                 k.get_value::<String, _>("ImagePath").unwrap_or_default(),
                 k.get_value::<u32, _>("Start").ok(),
             )),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(_) => Some((String::new(), None)),
-        }
-    });
+        };
+    let (paths, mut blocked_services, mut automatic_services) = service_registrations(read);
     let local = Path::new(ROOTS[0]);
     let mode = classify(
         &paths,
@@ -368,7 +432,18 @@ pub fn inspect() -> State {
         _ => None,
     };
     let store_blocked = root.is_some_and(|r| check_runtime(Path::new(r)).is_err());
-    let account = account_state(mode);
+    let owned = if mode == Mode::Owned {
+        owns_account().ok()
+    } else {
+        Some(false)
+    };
+    let account = account_state(
+        owned,
+        read(ACCOUNT.name),
+        &mut blocked_services,
+        &mut automatic_services,
+        Path::is_file,
+    );
     let ready = !store_blocked
         && blocked_services.is_empty()
         && (mode != Mode::Owned || matches!(account, Account::Managed | Account::External))
