@@ -9,12 +9,28 @@ thread_local! {
  static FOLDER:std::cell::RefCell<String>=const{std::cell::RefCell::new(String::new())};
  static RECEIVER:std::cell::RefCell<String>=const{std::cell::RefCell::new(String::new())};
  static FAIL:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+ static LOST_REPLY:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+}
+#[cfg(test)]
+async fn guarded_call(
+    _: Query,
+    pid: Option<u32>,
+    method: &str,
+    params: Value,
+    _: Duration,
+    allowed: impl FnOnce() -> bool,
+) -> Result<Value> {
+    if method == "smartshare.midrop.createSendTask" && FAIL.get() {
+        bail!("mock pipe open failure");
+    }
+    ensure!(allowed(), "mock call cancelled");
+    rpc(pid, method, params).await
 }
 #[cfg(test)]
 async fn rpc(_: Option<u32>, method: &str, params: Value) -> Result<Value> {
     CALLS.with_borrow_mut(|calls| calls.push((method.into(), params.clone())));
-    if method == "smartshare.midrop.createSendTask" && FAIL.get() {
-        bail!("mock send failure");
+    if method == "smartshare.midrop.createSendTask" && LOST_REPLY.get() {
+        bail!("mock lost reply");
     }
     Ok(match method {
         NEARBY => {
@@ -1754,18 +1770,30 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
                     c.transfer_inflight = true;
                 });
                 submitted = true;
-                let confirmed = rpc(pid, "smartshare.midrop.createSendTask", args)
-                    .await
-                    .is_ok();
+                // After the first write attempt a lost reply does not prove the host rejected the ZIP.
+                let mut attempted = false;
+                let confirmed = guarded_call(
+                    Devices,
+                    pid,
+                    "smartshare.midrop.createSendTask",
+                    args,
+                    Duration::from_secs(8),
+                    || {
+                        attempted = true;
+                        true
+                    },
+                )
+                .await
+                .is_ok();
                 tx.send_if_modified(|c| {
                     c.transfer_inflight = false;
-                    c.transfer_uncertain |= !confirmed;
+                    c.transfer_uncertain |= attempted && !confirmed;
                     false
                 });
                 if confirmed {
                     "已提交，请查看传输任务"
                 } else {
-                    if let Some(path) = staged_path {
+                    if !attempted && let Some(path) = staged_path {
                         tx.send_modify(|c| c.tools.staged.retain(|a| a.path != path));
                         let _ = tokio::task::spawn_blocking(move || archive::remove(&path)).await;
                     }
@@ -2003,6 +2031,7 @@ mod tests {
         FOLDER.with_borrow_mut(|folder| *folder = "C:\\Downloads".into());
         RECEIVER.with_borrow_mut(|name| *name = "测试电脑".into());
         FAIL.set(false);
+        LOST_REPLY.set(false);
         watch::channel(Cache::default()).0
     }
     fn simulate(tx: &watch::Sender<Cache>, name: &str, data: Value) {
@@ -2671,6 +2700,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lost_send_reply_keeps_zip_until_matching_completion() -> Result<()> {
+        let tx = context();
+        handle(Some(7), &tx, Request::Share).await;
+        let target = tx.borrow().tools.targets[0].clone();
+        let temp = tempfile::tempdir()?;
+        std::fs::write(temp.path().join("a.txt"), b"abc")?;
+        LOST_REPLY.set(true);
+        handle(
+            Some(7),
+            &tx,
+            Request::Send(target, [temp.path().to_owned()].into()),
+        )
+        .await;
+        LOST_REPLY.set(false);
+        assert_eq!(tx.borrow().tools.staged.len(), 1);
+        let zip = tx.borrow().tools.staged[0].path.clone();
+        assert!(zip.is_file() && tx.borrow().tools.unsent.is_none());
+        assert!(tx.borrow().transfer_uncertain);
+        simulate(
+            &tx,
+            "smartshare.midrop.event.taskSucceeded",
+            json!({"deviceId":123,"taskId":42,"task":{"files":[{"fileName":zip.file_name().unwrap().to_str().unwrap()}]}}),
+        );
+        cleanup_staged(&tx).await;
+        assert!(!zip.exists());
+        assert_eq!(calls("smartshare.midrop.createSendTask").len(), 1);
+        Ok(())
+    }
+    #[tokio::test]
     async fn failed_archive_submission_cleans_staged_entry() -> Result<()> {
         let tx = context();
         handle(None, &tx, Request::Share).await;
@@ -2685,6 +2743,8 @@ mod tests {
         FAIL.set(true);
         handle(Some(7), &tx, Request::Send(target, [first, second].into())).await;
         assert!(tx.borrow().tools.staged.is_empty());
+        assert!(!tx.borrow().transfer_uncertain);
+        assert!(calls("smartshare.midrop.createSendTask").is_empty());
         assert!(tx.borrow().tools.share_note.contains("结果未确认"));
         assert!(tx.borrow().tools.unsent.is_none());
         FAIL.set(false);
