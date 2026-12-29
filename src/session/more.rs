@@ -476,6 +476,26 @@ async fn toggle_readback_clears_pending_and_does_not_repeat_a_write() {
     REPLIES.with_borrow_mut(|r| r.insert(read.into(), json!({"enabled":true})));
     handle(Some(7), &tx, request).await;
     assert!(tx.borrow().more.settings.toggles[0].enabled);
+    tx.send_modify(|c| c.tools.preparing_send = true);
+    REPLIES.with_borrow_mut(|r| {
+        r.insert(
+            "smartshare.midrop.task.status.get".into(),
+            json!({"statuses":[]}),
+        )
+    });
+    handle(
+        Some(7),
+        &tx,
+        MoreRequest::Toggle(
+            Toggle {
+                kind: ToggleKind::Clipboard,
+                enabled: true,
+            },
+            false,
+        ),
+    )
+    .await;
+    assert!(tx.borrow().more.note.contains("请先结束正在进行的互联操作"));
     SENT.with_borrow_mut(|s| {
         assert_eq!(s.iter().filter(|(m, _)| m == write).count(), 1);
         s.clear();

@@ -39,6 +39,7 @@ pub struct View {
 #[derive(Clone)]
 pub(super) struct Bridge {
     commands: Receiver<Action>,
+    pending_send: PendingSend,
     publish_fn: Arc<dyn Fn(View) + Send + Sync>,
 }
 pub(super) fn attr(v: &Value, k: &str) -> Option<String> {
@@ -133,13 +134,37 @@ impl View {
     }
 }
 impl Bridge {
+    pub(super) fn host_cache(&self, mut cache: Cache) -> Cache {
+        cache.tools.unsent = self.pending_send.borrow().clone();
+        cache.pending_send = Some(self.pending_send.clone());
+        cache
+    }
+
     pub(super) fn publish(&self, c: &Cache, listening: bool, failed: bool) {
-        (self.publish_fn)(View::from_cache(c, listening, failed))
+        let mut view = View::from_cache(c, listening, failed);
+        if !listening && c.pending_send.is_none() {
+            view.tools.unsent = self.pending_send.borrow().clone();
+        }
+        (self.publish_fn)(view)
     }
 }
 pub(super) async fn next_action(ui: Option<&Bridge>) -> Option<Action> {
     match ui {
-        Some(u) => u.commands.recv().await.ok(),
+        Some(u) => {
+            let action = u.commands.recv().await.ok()?;
+            match &action {
+                Action::Tool(Request::Send(_, files)) => {
+                    u.pending_send.send_replace(Some(files.clone()));
+                }
+                Action::Tool(Request::DismissUnsent(files)) => {
+                    u.pending_send.send_modify(|slot| {
+                        slot.take_if(|old| Arc::ptr_eq(old, files));
+                    });
+                }
+                _ => {}
+            }
+            Some(action)
+        }
         None => std::future::pending().await,
     }
 }
@@ -162,6 +187,7 @@ pub fn backend(
 ) -> Result<()> {
     let ui = Bridge {
         commands,
+        pending_send: watch::channel(None).0,
         publish_fn: Arc::new(publish),
     };
     tokio::runtime::Builder::new_current_thread()
@@ -215,7 +241,7 @@ pub fn backend(
                     }
                 }
             }
-            let (tx, mut state) = watch::channel(Cache::default());
+            let (tx, mut state) = watch::channel(ui.host_cache(Cache::default()));
             let mut hw = tokio::task::JoinSet::new();
             let mut links = tokio::task::JoinSet::new();
             let mut jobs = tokio::task::JoinSet::new();
@@ -261,6 +287,56 @@ pub fn backend(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn dropped_send_is_recoverable_without_replaying_it() {
+        let (cmd, commands) = async_channel::unbounded();
+        let (views, output) = async_channel::unbounded();
+        let ui = Bridge {
+            commands,
+            pending_send: watch::channel(None).0,
+            publish_fn: Arc::new(move |view| {
+                views.try_send(view).unwrap();
+            }),
+        };
+        let file = std::env::current_dir().unwrap().join("Cargo.toml");
+        let target = Target {
+            id: 123,
+            name: "测试手机".into(),
+        };
+        cmd.try_send(Action::Tool(Request::Send(
+            target.clone(),
+            Arc::from([file.clone()]),
+        )))
+        .unwrap();
+        drop(next_action(Some(&ui)).await);
+        ui.publish(&Cache::default(), false, true);
+        let failed = output.try_recv().unwrap();
+        let files = failed.tools.unsent.unwrap();
+        assert_eq!(&*files, std::slice::from_ref(&file));
+        ui.publish(&ui.host_cache(Cache::default()), true, false);
+        assert!(Arc::ptr_eq(
+            &files,
+            output.try_recv().unwrap().tools.unsent.as_ref().unwrap()
+        ));
+        assert!(ui.commands.is_empty());
+        cmd.try_send(Action::Tool(Request::DismissUnsent(files)))
+            .unwrap();
+        drop(next_action(Some(&ui)).await);
+        ui.publish(&Cache::default(), false, true);
+        assert!(output.try_recv().unwrap().tools.unsent.is_none());
+        let (tx, _) = watch::channel(ui.host_cache(Cache::default()));
+        tools::handle(None, &tx, Request::Share).await;
+        cmd.try_send(Action::Tool(Request::Send(target, [file].into())))
+            .unwrap();
+        let Some(Action::Tool(request)) = next_action(Some(&ui)).await else {
+            panic!()
+        };
+        tools::handle(None, &tx, request).await;
+        assert!(tx.borrow().tools.share_note.contains("已提交"));
+        ui.publish(&Cache::default(), false, true);
+        assert!(output.try_recv().unwrap().tools.unsent.is_none());
+    }
+
     #[test]
     fn connection_alias_and_disconnect() -> Result<()> {
         let mut c = Cache::default();

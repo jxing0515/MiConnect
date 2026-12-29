@@ -289,7 +289,7 @@ pub enum Request {
     Share,
     Clipboard,
     Close,
-    Send(Target, Vec<PathBuf>),
+    Send(Target, std::sync::Arc<[PathBuf]>),
     DismissUnsent(std::sync::Arc<[PathBuf]>),
     HideTask(TransferTask),
     Copy(Clip),
@@ -1614,14 +1614,14 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
             let mut staged_path = None;
             if valid && archive::needs_archive(&original) {
                 tx.send_modify(|c| c.tools.share_note = "正在打包文件夹 / 多目录文件…".into());
-                match archive::prepare(original.clone()).await {
+                match archive::prepare(original.to_vec()).await {
                     Ok(file) => {
                         prepared = Some(file);
                     }
                     Err(error) => {
                         tx.send_modify(|c| {
                             c.tools.preparing_send = false;
-                            c.tools.unsent = Some(original.into());
+                            c.tools.unsent = Some(original);
                             c.tools.share_note = format!("打包失败，未发送：{error}");
                         });
                         return;
@@ -1636,7 +1636,7 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
                         .is_ok_and(|items| items.contains(&to)));
             let paths = prepared
                 .as_ref()
-                .map_or(original.as_slice(), |file| std::slice::from_ref(&file.path));
+                .map_or(original.as_ref(), |file| std::slice::from_ref(&file.path));
             let mut submitted = false;
             let note = if !valid {
                 "接收方已变化，未发送"
@@ -1656,6 +1656,12 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
                     });
                 }
                 tx.send_if_modified(|c| {
+                    // Once the RPC starts, disconnection no longer proves the files were not sent.
+                    if let Some(pending) = &c.pending_send {
+                        pending.send_modify(|slot| {
+                            slot.take_if(|old| std::sync::Arc::ptr_eq(old, &original));
+                        });
+                    }
                     c.transfer_inflight = true;
                     false
                 });
@@ -1685,7 +1691,7 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
                 if submitted {
                     c.tools.await_transfer_status();
                 } else if !original.is_empty() {
-                    c.tools.unsent = Some(original.into());
+                    c.tools.unsent = Some(original);
                 }
                 c.tools.share_note = note.into();
             });
@@ -1834,7 +1840,12 @@ pub(super) async fn send_test(name: &str, path: &str) -> Result<()> {
         "expected one matching receiver, got {}",
         candidates.len()
     );
-    handle(None, &tx, Request::Send(candidates[0].clone(), vec![path])).await;
+    handle(
+        None,
+        &tx,
+        Request::Send(candidates[0].clone(), [path].into()),
+    )
+    .await;
     ensure!(
         tx.borrow().tools.share_note == "已提交，请查看传输任务",
         "{}",
@@ -1935,16 +1946,21 @@ mod tests {
         assert_eq!(tx.borrow().tools.targets.len(), 1);
         let file = std::env::current_dir().unwrap().join("Cargo.toml");
         let method = "smartshare.midrop.createSendTask";
-        handle(None, &tx, Request::Send(target.clone(), vec![])).await;
+        handle(None, &tx, Request::Send(target.clone(), [].into())).await;
         assert!(calls(method).is_empty());
-        handle(None, &tx, Request::Send(target.clone(), vec![file.clone()])).await;
+        handle(
+            None,
+            &tx,
+            Request::Send(target.clone(), [file.clone()].into()),
+        )
+        .await;
         let req = &calls(method)[0];
         assert_eq!(req["deviceId"], "123");
         assert_eq!(req["files"], json!([file]));
         assert_eq!(req["type"], 3);
         assert!(tx.borrow().tools.transfers_busy());
         target.name = "changed".into();
-        handle(None, &tx, Request::Send(target, vec![file.clone()])).await;
+        handle(None, &tx, Request::Send(target, [file.clone()].into())).await;
         assert_eq!(calls(method).len(), 1);
         let failed = tx.borrow().tools.unsent.clone().unwrap();
         assert_eq!(&*failed, &[file]);
@@ -2425,7 +2441,7 @@ mod tests {
         std::fs::write(&first, b"a")?;
         std::fs::write(&second, b"b")?;
         FAIL.set(true);
-        handle(Some(7), &tx, Request::Send(target, vec![first, second])).await;
+        handle(Some(7), &tx, Request::Send(target, [first, second].into())).await;
         assert!(tx.borrow().tools.staged.is_empty());
         assert!(tx.borrow().tools.share_note.contains("结果未确认"));
         assert!(tx.borrow().tools.unsent.is_none());

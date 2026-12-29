@@ -172,9 +172,12 @@ async fn guarded_call(
 async fn rpc(owner: Option<u32>, method: &str, params: Value) -> Result<Value> {
     call(Devices, owner, method, params).await
 }
+type PendingSend = watch::Sender<Option<std::sync::Arc<[std::path::PathBuf]>>>;
+
 #[derive(Default, Clone)]
 struct Cache {
     tools: Tools,
+    pending_send: Option<PendingSend>,
     transfer_inflight: bool,
     transfer_uncertain: bool,
     controls: Controls,
@@ -213,6 +216,22 @@ impl StartupRetries {
     }
 }
 impl Cache {
+    fn locally_idle(&self) -> bool {
+        !self.tools.transfers_busy()
+            && !self.transfer_inflight
+            && !self.transfer_uncertain
+            && self.controls.idle_for_restore()
+            && self.more.idle()
+            && self.pending_send.as_ref().is_none_or(|pending| {
+                pending.borrow().as_ref().is_none_or(|files| {
+                    self.tools
+                        .unsent
+                        .as_ref()
+                        .is_some_and(|old| std::sync::Arc::ptr_eq(old, files))
+                })
+            })
+    }
+
     fn update(&mut self, method: &str, data: &Value, base: u64) -> Result<bool> {
         let slot = match method {
             LIST if self.catalog_revision != base => return Ok(false),
@@ -498,9 +517,13 @@ async fn watch_host(
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos()
     );
-    let (tx, mut rx) = watch::channel(Cache {
+    let cache = Cache {
         services,
         ..Default::default()
+    };
+    let (tx, mut rx) = watch::channel(match ui {
+        Some(ui) => ui.host_cache(cache),
+        None => cache,
     });
     let mut listeners = tokio::task::JoinSet::new();
     for i in 0..4 {
@@ -620,11 +643,7 @@ async fn watch_host(
         link_jobs.shutdown().await;
         if tx.borrow().tools.clip_open{tools::handle(owner,&tx,Request::Close).await;}
         if services::managed() {
-            let local_idle = {
-                let c = tx.borrow();
-                !c.tools.transfers_busy() && !c.transfer_inflight && !c.transfer_uncertain
-                    && c.controls.idle_for_restore() && c.more.idle()
-            };
+            let local_idle = tx.borrow().locally_idle();
             *idle = local_idle && inspect_idle(owner).await.unwrap_or(false);
             println!("service restore idle={idle}");
         }

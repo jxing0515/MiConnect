@@ -695,14 +695,7 @@ pub(super) async fn set(
         return Ok(());
     }
     if !enabled {
-        let idle = {
-            let c = tx.borrow();
-            c.more.idle()
-                && c.controls.idle_for_restore()
-                && c.tools.incoming.is_empty()
-                && !c.transfer_inflight
-                && !c.transfer_uncertain
-        };
+        let idle = tx.borrow().locally_idle();
         ensure!(idle, "请先结束正在进行的互联操作");
         let statuses = rpc(owner, "smartshare.midrop.task.status.get", json!({})).await?;
         ensure!(

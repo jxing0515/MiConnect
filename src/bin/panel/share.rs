@@ -221,7 +221,7 @@ impl Panel {
                     return;
                 }
                 if let Some(to) = p.selection.target.clone() {
-                    let request = Request::Send(to, p.selection.files.clone());
+                    let request = Request::Send(to, p.selection.files.as_slice().into());
                     if p.cmd.try_send(Action::Tool(request)).is_ok() {
                         p.selection.files.clear();
                         p.selection.target = None;

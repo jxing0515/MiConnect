@@ -219,14 +219,7 @@ pub(super) async fn action(
                         && current.id == expected.id,
                     "账号已变化，请刷新"
                 );
-                let idle = {
-                    let c = tx.borrow();
-                    c.more.idle()
-                        && c.controls.idle_for_restore()
-                        && c.tools.incoming.is_empty()
-                        && !c.transfer_inflight
-                        && !c.transfer_uncertain
-                };
+                let idle = tx.borrow().locally_idle();
                 ensure!(
                     idle && inspect_idle(Some(owner)).await?,
                     "请先结束传输和设备协同"
@@ -238,6 +231,9 @@ pub(super) async fn action(
                     c.connections = None;
                     c.catalog_revision += 1;
                     c.revision += 1;
+                    if let Some(pending) = &c.pending_send {
+                        pending.send_replace(None);
+                    }
                     c.tools = Tools::default();
                     c.controls = Controls::default();
                     c.levels = battery::Levels::default();
