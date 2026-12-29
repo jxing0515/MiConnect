@@ -92,6 +92,51 @@ fn base(dark: bool) -> gpui::Div {
         ))
 }
 
+impl Selection {
+    fn switch_settings(&mut self, current: Option<SettingsPage>, page: SettingsPage) {
+        if current == Some(page) {
+            return;
+        }
+        let section = if page == Headphones {
+            Section::Earphones
+        } else if page == Account {
+            Section::Account
+        } else {
+            Section::Settings
+        };
+        *self = Selection {
+            page: if page == Receive {
+                Page::Share
+            } else {
+                Page::More
+            },
+            more_section: section,
+            feature_tab: self.feature_tab,
+            name_editor: self.name_editor.take(),
+            ..Default::default()
+        };
+    }
+}
+
+#[test]
+fn settings_navigation_preserves_tabs_but_not_cross_page_confirmations() {
+    let mut s = Selection::default();
+    s.switch_settings(None, Features);
+    s.feature_tab = 3;
+    s.switch_settings(Some(Features), Receive);
+    s.confirm_share(
+        "更改范围".into(),
+        Request::SetScope(ReceiveScope::Off, ReceiveScope::Account),
+    );
+    s.switch_settings(Some(Receive), Receive);
+    assert!(s.share_confirm.is_some());
+    s.switch_settings(Some(Receive), Headphones);
+    assert!(s.share_confirm.is_none() && s.more_section == Section::Earphones);
+    s.switch_settings(Some(Headphones), Features);
+    assert!(s.page == Page::More && s.more_section == Section::Settings);
+    assert_eq!(s.feature_tab, 3);
+}
+
 impl Panel {
     pub(crate) fn settings_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
         if self.selection.picking {
@@ -100,28 +145,21 @@ impl Panel {
         if self.settings == Some(Receive) && page != Receive {
             let _ = self.cmd.try_send(Action::Tool(Request::Receiver(false)));
         }
+        self.selection.switch_settings(self.settings, page);
         self.settings = Some(page);
-        let section = if page == Headphones {
-            Section::Earphones
-        } else if page == Account {
-            Section::Account
-        } else {
-            Section::Settings
-        };
-        self.selection = Selection {
-            page: if page == Receive {
-                Page::Share
-            } else {
-                Page::More
-            },
-            more_section: section,
-            ..Default::default()
-        };
-        let _ = self.cmd.try_send(match page {
+        let action = match page {
             Receive => Action::Tool(Request::Receiver(true)),
             Devices => Action::Refresh,
-            _ => Action::More(self.page_request(section)),
-        });
+            _ => Action::More(self.page_request(self.selection.more_section)),
+        };
+        if self.cmd.try_send(action).is_err() {
+            let message = "未能加载最新设置，请重新连接后刷新。";
+            if page == Receive {
+                self.view.tools.receiver_note = message.into();
+            } else {
+                self.view.more.note = message.into();
+            }
+        }
         cx.notify();
     }
 

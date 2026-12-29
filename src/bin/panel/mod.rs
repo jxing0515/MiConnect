@@ -497,26 +497,50 @@ impl Panel {
                 "跨设备历史记录"
             }));
         header = header.child(button("刷新").id("refresh-tool").on_click(cx.listener(
-            move |p, _, _, _| {
-                let _ = p.cmd.try_send(Action::Tool(if receiver {
+            move |p, _, _, cx| {
+                let request = if receiver {
                     Request::Receiver(true)
                 } else if share {
                     Request::Share
                 } else {
                     Request::Clipboard
-                }));
+                };
+                if p.cmd.try_send(Action::Tool(request)).is_err() {
+                    let t = &mut p.view.tools;
+                    let message = if receiver {
+                        &mut t.receiver_note
+                    } else if share {
+                        &mut t.share_note
+                    } else {
+                        &mut t.clip_note
+                    };
+                    *message = "刷新请求未提交，请检查连接后重试。".into();
+                    cx.notify();
+                }
             },
         )));
         if share {
-            if let Some((_, field)) = &self.selection.name_editor
+            if let Some((original, field)) = &self.selection.name_editor
                 && self.selection.share_confirm.is_none()
             {
+                if let Some(current) = &t.receiver_name
+                    && current != original
+                {
+                    list = list.child(note(format!(
+                        "当前接收名称已变为「{current}」。草稿已保留，请核对后再继续。"
+                    )));
+                }
                 list=list.child(note("输入新的接收名称（1–128 字符），【】表示选区")).child(field.clone())
                     .child(note(t.receiver_note.clone()))
                     .child(div().flex().gap_2().child(button("取消").id("name-back").on_click(cx.listener(|p,_,_,cx|{
                         p.selection.name_editor=None;cx.notify();
                     }))).child(button("下一步").id("name-save").on_click(cx.listener(|p,_,_,cx|{
-                        if let Some((previous,input))=p.selection.name_editor.clone(){
+                        if let Some((_,input))=p.selection.name_editor.clone(){
+                            let Some(previous) = p.view.tools.receiver_name.clone() else {
+                                p.view.tools.receiver_note="暂时无法核对当前名称，草稿已保留，请刷新。".into();
+                                cx.notify();
+                                return;
+                            };
                             if let Some(requested)=input.read(cx).value().filter(|v|v!=&previous){
                                 p.view.tools.receiver_note.clear();
                                 p.selection.confirm_share(format!("将接收名称从「{previous}」改为「{requested}」？"),Request::SetReceiverName{previous,requested});
