@@ -69,6 +69,15 @@ pub(super) fn handle(args: &[String]) -> bool {
     if args.len() == 1 && state.ready {
         return false;
     }
+    let cached = deploy::cached_package();
+    let notes = deploy::dependency_notes();
+    let package = std::env::current_exe()
+        .ok()
+        .and_then(|exe| {
+            exe.parent()
+                .map(|dir| dir.join("XiaomiPCManager_6.0.2.47.exe"))
+        })
+        .filter(|p| p.is_file());
     let launch = std::rc::Rc::new(std::cell::Cell::new(false));
     let requested = launch.clone();
     gpui_platform::application()
@@ -91,14 +100,9 @@ pub(super) fn handle(args: &[String]) -> bool {
                 let app = cx.new(|_| Setup {
                     launch: requested,
                     state,
-                    package: std::env::current_exe()
-                        .ok()
-                        .and_then(|exe| {
-                            exe.parent()
-                                .map(|dir| dir.join("XiaomiPCManager_6.0.2.47.exe"))
-                        })
-                        .filter(|p| p.is_file()),
-                    notes: deploy::dependency_notes(),
+                    package,
+                    cached,
+                    notes,
                     rejected: false,
                     download_ticket: None,
                     busy: None,
@@ -131,6 +135,7 @@ struct Setup {
     launch: std::rc::Rc<std::cell::Cell<bool>>,
     state: deploy::State,
     package: Option<PathBuf>,
+    cached: Option<PathBuf>,
     rejected: bool,
     notes: Vec<String>,
     busy: Option<Task>,
@@ -156,6 +161,41 @@ fn control(label: &'static str) -> gpui::Div {
 
 fn needs_download(task: Task, has_source: bool, rejected: bool) -> bool {
     (!has_source || rejected) && matches!(task, Task::Install | Task::Repair)
+}
+
+fn can_continue_download(next: Task, mode: Mode, account: Account, cached: bool) -> bool {
+    cached
+        && matches!(next, Task::Install | Task::Repair)
+        && next.allowed(mode)
+        && account != Account::Conflict
+}
+
+#[test]
+fn download_handoff_rechecks_runtime_and_source_before_continuing() {
+    for (task, mode) in [(Task::Install, Mode::Fresh), (Task::Repair, Mode::Owned)] {
+        assert!(can_continue_download(task, mode, Account::Missing, true));
+        assert!(can_continue_download(task, mode, Account::External, true));
+        assert!(!can_continue_download(task, mode, Account::Conflict, true));
+        assert!(!can_continue_download(task, mode, Account::Managed, false));
+        assert!(!can_continue_download(
+            task,
+            Mode::External,
+            Account::Managed,
+            true
+        ));
+    }
+    assert!(!can_continue_download(
+        Task::Install,
+        Mode::Owned,
+        Account::Managed,
+        true
+    ));
+    assert!(!can_continue_download(
+        Task::Uninstall,
+        Mode::Owned,
+        Account::Managed,
+        true
+    ));
 }
 
 #[test]
@@ -234,7 +274,14 @@ impl Setup {
             if result.is_ok() && matches!(task, Task::Install | Task::Repair) {
                 uninstall::register();
             }
-            let _ = tx.send_blocking(result);
+            let snapshot = (!matches!(result, Ok(None))).then(|| {
+                (
+                    deploy::inspect(),
+                    deploy::dependency_notes(),
+                    deploy::cached_package(),
+                )
+            });
+            let _ = tx.send_blocking((result, snapshot));
         });
         cx.spawn_in(w, async move |this, cx| {
             while let Ok(status) = updates.recv().await {
@@ -245,12 +292,15 @@ impl Setup {
                     }
                 });
             }
-            let result = rx
+            let (result, snapshot) = rx
                 .recv()
                 .await
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("维护进程意外退出")));
+                .unwrap_or_else(|_| (Err(anyhow::anyhow!("维护进程意外退出")), None));
             let _ = this.update_in(cx, |s, w, cx| {
                 s.busy = None;
+                if let Some(snapshot) = snapshot {
+                    (s.state, s.notes, s.cached) = snapshot;
+                }
                 if task == Task::Download && s.download_ticket.take().is_none() {
                     s.message = if result.is_ok() {
                         if s.package.is_none() {
@@ -285,10 +335,19 @@ impl Setup {
                     Ok(Some(text)) if task == Task::Download => {
                         s.package = None;
                         if let Some(next) = after_download {
-                            s.run(next, None, w, cx);
-                            return;
+                            if can_continue_download(next, s.state.mode, s.state.account, s.cached.is_some()) {
+                                s.run(next, None, w, cx);
+                                return;
+                            }
+                            s.failed = true;
+                            if s.cached.is_none() {
+                                "下载后未找到缓存，未继续部署。请检查下载目录或选择本地包。".into()
+                            } else {
+                                "已缓存安装包，但运行时或账号服务状态已变化。未继续部署，请核对当前状态。".into()
+                            }
+                        } else {
+                            text
                         }
-                        text
                     }
                     Ok(Some(_)) if task == Task::Verify => {
                         "安装包校验通过。已检查版本、组件清单与签名，未注册服务。".into()
@@ -300,8 +359,6 @@ impl Setup {
                     Err(e) if deploy::cancelled(&e) => "已取消，未执行维护操作。".into(),
                     Err(e) => format!("{e:#}"),
                 };
-                s.state = deploy::inspect();
-                s.notes = deploy::dependency_notes();
                 w.activate_window();
                 cx.notify();
             });
@@ -461,14 +518,14 @@ impl Render for Setup {
                     .child(div().text_size(px(13.)).child(self.message.clone())),
             );
         }
-        let cached = deploy::cached_package();
+        let cached = &self.cached;
         let has_source = self.package.is_some() || cached.is_some();
         let label = self
             .package
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| {
-                if let Some(path) = &cached {
+                if let Some(path) = cached {
                     format!("已缓存：{}", path.display())
                 } else {
                     "尚未选择安装包，可从小米下载或选择本地 EXE".into()

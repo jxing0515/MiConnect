@@ -408,6 +408,40 @@ fn check_pages(tx: &Sender<Msg>, path: String, own: bool) -> Result<()> {
     }
     Ok(())
 }
+fn start_for_selection(
+    mut deliver: impl FnMut() -> Result<bool>,
+    serve: impl FnOnce() -> bool,
+) -> Result<bool> {
+    if deliver()? {
+        return Ok(false);
+    }
+    if serve() {
+        return Ok(true);
+    }
+    // Another instance may have won the race after the first pipe lookup.
+    anyhow::ensure!(deliver()?, "未找到可接收文件选择的托盘窗口");
+    Ok(false)
+}
+
+#[test]
+fn ambiguous_selection_handoff_never_retries_or_starts_another_tray() {
+    let mut attempts = 0;
+    let result = start_for_selection(
+        || {
+            attempts += 1;
+            anyhow::bail!("模拟确认超时")
+        },
+        || false,
+    );
+    assert!(result.is_err());
+    assert_eq!(attempts, 1);
+    assert!(start_for_selection(|| Ok(false), || true).unwrap());
+    assert!(!start_for_selection(|| Ok(true), || panic!()).unwrap());
+    assert!(start_for_selection(|| Ok(false), || false).is_err());
+    let mut appeared = [false, true].into_iter();
+    assert!(!start_for_selection(|| Ok(appeared.next().unwrap()), || false).unwrap());
+}
+
 fn main() {
     let raw: Vec<_> = std::env::args_os().collect();
     let args: Vec<_> = raw
@@ -454,11 +488,6 @@ fn main() {
                 .collect::<Vec<_>>()
         })
         .filter(|paths| !paths.is_empty());
-    if let Some(paths) = &send_files {
-        if session::shell::deliver(paths.clone()).unwrap_or(false) {
-            return;
-        }
-    }
     let path = args
         .windows(2)
         .find(|w| w[0] == "--bench")
@@ -473,15 +502,22 @@ fn main() {
     let measuring = path.is_some() || smoke.is_some();
     let (tx, rx) = async_channel::unbounded::<Msg>();
     let send_tx = tx.clone();
-    let primary =
-        session::shell::serve(move |paths| send_tx.try_send(Msg::SendFiles(paths)).is_ok());
-    if !primary && let Some(paths) = &send_files {
-        if session::shell::deliver(paths.clone()).unwrap_or(false) {
-            return;
-        }
-    }
+    let serve =
+        move || session::shell::serve(move |paths| send_tx.try_send(Msg::SendFiles(paths)).is_ok());
     if let Some(paths) = send_files {
+        match start_for_selection(|| session::shell::deliver(paths.clone()), serve) {
+            Ok(false) => return,
+            Err(error) => {
+                managed::show_error(&format!(
+                    "未能确认文件选择是否已转交。请先查看 MiConnect 的互传页，若没有所选文件，可直接拖入。\n{error:#}"
+                ));
+                return;
+            }
+            Ok(true) => {}
+        }
         let _ = tx.try_send(Msg::SendFiles(paths));
+    } else {
+        serve();
     }
     let (cmd, commands) = async_channel::unbounded();
     let (ready, done) = mpsc::channel();
