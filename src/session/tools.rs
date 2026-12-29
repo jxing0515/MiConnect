@@ -284,6 +284,7 @@ pub struct Tools {
     cancelling: std::collections::HashMap<TransferId, Instant>,
     hidden_tasks: std::collections::HashSet<TransferId>,
     staged: Vec<StagedArchive>,
+    submissions: std::collections::HashMap<String, usize>,
 }
 #[derive(Clone)]
 pub enum Request {
@@ -567,10 +568,16 @@ impl Tools {
     fn update_staged(&mut self, value: &Value, terminal: bool) {
         let task = value.get("task").filter(|v| v.is_object()).unwrap_or(value);
         let device = text(&task["deviceId"]).or_else(|| text(&value["deviceId"]));
-        let number = text(&task["taskId"])
+        let Some(number) = text(&task["taskId"])
             .or_else(|| text(&value["taskId"]))
+            .and_then(|n| n.parse::<i32>().ok())
+            .filter(|n| *n > 0)
+        else {
+            return;
+        };
+        let nonce = text(&task["nounce"])
+            .or_else(|| text(&value["nounce"]))
             .and_then(|n| n.parse::<i32>().ok());
-        let nonce = text(&task["nounce"]).and_then(|n| n.parse::<i32>().ok());
         if value["receive"] == true
             || text(&value["type"])
                 .or_else(|| text(&task["taskType"]))
@@ -584,10 +591,15 @@ impl Tools {
             .filter(|files| files.len() == 1)
             .and_then(|files| files[0]["fileName"].as_str());
         for archive in &mut self.staged {
-            if device.as_deref() != Some(archive.device.as_str()) || number.is_none() {
+            if device.as_deref() != Some(archive.device.as_str())
+                || archive.task.is_some_and(|id| id != number)
+                || archive
+                    .nonce
+                    .is_some_and(|old| nonce.is_some_and(|new| old != new))
+            {
                 continue;
             }
-            if source.is_some_and(|source| {
+            let named = source.is_some_and(|source| {
                 archive
                     .path
                     .to_str()
@@ -597,16 +609,17 @@ impl Tools {
                         .file_name()
                         .and_then(|name| name.to_str())
                         .is_some_and(|name| name.eq_ignore_ascii_case(source))
-            }) {
-                archive.task = number;
-                archive.nonce = nonce;
-            }
-            if terminal
-                && archive.task == number
-                && archive
-                    .nonce
-                    .is_none_or(|old| nonce.is_none_or(|new| old == new))
+            });
+            if named {
+                archive.task = Some(number);
+                archive.nonce = nonce.or(archive.nonce);
+            } else if task.get("files").is_some()
+                || archive.task != Some(number)
+                || archive.nonce.is_none()
             {
+                continue;
+            }
+            if terminal && archive.nonce == nonce {
                 archive.complete = true;
             }
         }
@@ -744,31 +757,31 @@ impl Tools {
         }
         if m == "smartshare.midrop.event.createSendTaskResult" {
             let device = text(&p["deviceId"]);
-            let result = text(&p["result"])
-                .and_then(|v| v.parse::<i64>().ok())
-                .unwrap_or(-1);
-            let task = text(&p["taskId"])
-                .and_then(|v| v.parse::<i32>().ok())
-                .filter(|n| *n > 0);
+            let Some(result) = text(&p["result"]).and_then(|v| v.parse::<i64>().ok()) else {
+                return false;
+            };
             if result == 0 {
-                if let Some(task) = task
-                    && let Some(entry) = self.staged.iter_mut().rev().find(|a| {
-                        a.task.is_none()
-                            && device
-                                .as_deref()
-                                .is_none_or(|d| a.device.eq_ignore_ascii_case(d))
-                    })
-                {
-                    entry.task = Some(task);
-                }
+                self.update_staged(p, false);
                 self.await_transfer_status();
                 return true;
             }
-            let index = self.staged.iter().rposition(|a| {
-                a.task.is_none()
-                    && device
-                        .as_deref()
-                        .is_none_or(|d| a.device.eq_ignore_ascii_case(d))
+            // A device-only failure can be a replay of an earlier send, including a loose file.
+            let index = device.and_then(|device| {
+                if self.submissions.get(&device) != Some(&1)
+                    || p.get("files").is_some()
+                    || p.get("task").is_some()
+                    || text(&p["taskId"]).as_deref() != Some("0")
+                    || text(&p["fileCount"]).as_deref() != Some("1")
+                {
+                    return None;
+                }
+                let mut matches = self
+                    .staged
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, a)| a.device == device);
+                let (i, archive) = matches.next()?;
+                (archive.task.is_none() && matches.next().is_none()).then_some(i)
             });
             let removed = index.is_some();
             if let Some(index) = index {
@@ -1701,10 +1714,11 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
             } else if !valid {
                 "接收方已变化，未发送"
             } else if let Some(args) = args {
-                if let Some(file) = prepared.take() {
-                    let path = file.persist();
-                    staged_path = Some(path.clone());
-                    tx.send_modify(|c| {
+                tx.send_modify(|c| {
+                    *c.tools.submissions.entry(to.id.to_string()).or_default() += 1;
+                    if let Some(file) = prepared.take() {
+                        let path = file.persist();
+                        staged_path = Some(path.clone());
                         c.tools.staged.push(StagedArchive {
                             path,
                             device: to.id.to_string(),
@@ -1713,9 +1727,7 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
                             submitted: Instant::now(),
                             complete: false,
                         })
-                    });
-                }
-                tx.send_modify(|c| {
+                    }
                     c.tools.preparation = None;
                     c.tools.share_note = "正在提交发送任务…".into();
                     // Once the RPC starts, disconnection no longer proves the files were not sent.
@@ -2612,6 +2624,73 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn ambiguous_receipts_do_not_claim_or_delete_a_different_archive() {
+        let mut tools = Tools::default();
+        for path in ["first.zip", "second.zip"] {
+            tools.staged.push(StagedArchive {
+                path: path.into(),
+                device: "123".into(),
+                task: None,
+                nonce: None,
+                submitted: Instant::now(),
+                complete: false,
+            });
+        }
+        let result = "smartshare.midrop.event.createSendTaskResult";
+        tools.event(result, &json!({"deviceId":123,"taskId":8,"result":0}));
+        assert!(tools.staged.iter().all(|a| a.task.is_none()));
+        tools.event(
+            result,
+            &json!({"deviceId":123,"taskId":0,"result":301,"fileCount":1}),
+        );
+        assert_eq!(tools.staged.len(), 2);
+        let created = json!({"deviceId":123,"taskId":8,"task":{"nounce":9,"files":[{"fileName":"first.zip"}]}});
+        tools.event("smartshare.midrop.event.taskCreated", &created);
+        tools.event(result, &json!({"deviceId":123,"taskId":8,"result":0}));
+        assert_eq!(tools.staged[0].task, Some(8));
+        assert_eq!(tools.staged[1].task, None);
+        let finished = "smartshare.midrop.event.taskSucceeded";
+        for event in [
+            json!({"deviceId":123,"taskId":8}),
+            json!({"deviceId":123,"taskId":8,"task":{"nounce":10,"files":[{"fileName":"first.zip"}]}}),
+            json!({"deviceId":123,"taskId":8,"task":{"nounce":9,"files":[{"fileName":"other.zip"}]}}),
+        ] {
+            tools.event(finished, &event);
+            assert!(!tools.staged[0].complete);
+        }
+        tools.event(finished, &created);
+        assert!(tools.staged[0].complete);
+        assert!(!tools.staged[1].complete);
+    }
+    #[tokio::test]
+    async fn late_failure_after_loose_file_does_not_remove_next_zip() -> Result<()> {
+        let tx = context();
+        handle(Some(7), &tx, Request::Share).await;
+        let target = tx.borrow().tools.targets[0].clone();
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("a.txt");
+        std::fs::write(&path, b"abc")?;
+        for source in [path, temp.path().to_owned()] {
+            handle(Some(7), &tx, Request::Send(target.clone(), [source].into())).await;
+        }
+        let zip = tx.borrow().tools.staged[0].path.clone();
+        simulate(
+            &tx,
+            "smartshare.midrop.event.createSendTaskResult",
+            json!({"deviceId":123,"taskId":0,"result":301,"fileCount":1}),
+        );
+        let retained = zip.is_file();
+        simulate(
+            &tx,
+            "smartshare.midrop.event.taskSucceeded",
+            json!({"deviceId":123,"taskId":42,"task":{"files":[{"fileName":zip.file_name().unwrap().to_str().unwrap()}]}}),
+        );
+        cleanup_staged(&tx).await;
+        assert!(retained);
+        assert!(!zip.exists());
+        Ok(())
+    }
+    #[test]
     fn create_send_result_failure_cleans_archive_and_reports() -> Result<()> {
         let tx = context();
         let directory = tempfile::Builder::new()
@@ -2629,6 +2708,7 @@ mod tests {
         let _root = directory.keep();
         tx.send_modify(|c| {
             c.tools.share_open = true;
+            c.tools.submissions.insert("123".into(), 1);
             c.tools.staged.push(StagedArchive {
                 path: path.clone(),
                 device: "123".into(),
