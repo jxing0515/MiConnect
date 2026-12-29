@@ -1,6 +1,57 @@
 use super::*;
 use fluent::card;
 use gpui::rgba;
+use std::sync::Arc;
+
+fn dismiss_unsent(
+    tools: &mut session::Tools,
+    previous: &Arc<[PathBuf]>,
+    cmd: &Sender<Action>,
+) -> bool {
+    if !tools
+        .unsent
+        .as_ref()
+        .is_some_and(|v| Arc::ptr_eq(v, previous))
+    {
+        return false;
+    }
+    const RETRY: &str = "操作未提交，已保留未发送的文件记录，请重试。";
+    if cmd
+        .try_send(Action::Tool(Request::DismissUnsent(previous.clone())))
+        .is_err()
+    {
+        tools.share_note = RETRY.into();
+        return false;
+    }
+    if tools.share_note == RETRY {
+        tools.share_note.clear();
+    }
+    tools.unsent = None;
+    true
+}
+
+#[test]
+fn dismiss_only_consumes_the_current_batch_after_queueing() {
+    let mut tools = session::Tools::default();
+    let files: Arc<[PathBuf]> = [r"D:\draft.txt".into()].into();
+    tools.unsent = Some(files.clone());
+    let (cmd, rx) = async_channel::unbounded();
+    rx.close();
+    assert!(!dismiss_unsent(&mut tools, &files, &cmd));
+    assert!(Arc::ptr_eq(tools.unsent.as_ref().unwrap(), &files));
+    assert!(tools.share_note.contains("重试"));
+    let (cmd, rx) = async_channel::unbounded();
+    let stale: Arc<[PathBuf]> = files.to_vec().into();
+    assert!(!dismiss_unsent(&mut tools, &stale, &cmd));
+    assert!(dismiss_unsent(&mut tools, &files, &cmd));
+    assert!(!dismiss_unsent(&mut tools, &files, &cmd));
+    assert!(tools.unsent.is_none());
+    assert!(tools.share_note.is_empty());
+    assert!(
+        matches!(rx.try_recv(), Ok(Action::Tool(Request::DismissUnsent(batch))) if Arc::ptr_eq(&batch, &files))
+    );
+    assert!(rx.is_empty());
+}
 
 impl Panel {
     fn accent(&self) -> gpui::Rgba {
@@ -90,24 +141,12 @@ impl Panel {
                     let previous = unsent.clone();
                     actions = actions.child(button(label).id(label).on_click(cx.listener(
                         move |p, _, _, cx| {
-                            if p.selection.picking
-                                || !p.selection.files.is_empty()
-                                || !p
-                                    .view
-                                    .tools
-                                    .unsent
-                                    .as_ref()
-                                    .is_some_and(|v| std::sync::Arc::ptr_eq(v, &previous))
-                            {
+                            if p.selection.picking || !p.selection.files.is_empty() {
                                 return;
                             }
-                            if restore {
+                            if dismiss_unsent(&mut p.view.tools, &previous, &p.cmd) && restore {
                                 p.set_send_files(previous.to_vec(), cx);
                             }
-                            let _ = p
-                                .cmd
-                                .try_send(Action::Tool(Request::DismissUnsent(previous.clone())));
-                            p.view.tools.unsent = None;
                             cx.notify();
                         },
                     )));
