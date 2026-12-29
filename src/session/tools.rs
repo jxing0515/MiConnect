@@ -1684,7 +1684,6 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
                     .and_then(|v| targets(&v))
                     .is_ok_and(|items| items.contains(&to));
             let mut prepared = None;
-            let mut staged_path = None;
             if valid {
                 tx.send_modify(|c| {
                     c.tools.share_note =
@@ -1746,32 +1745,9 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
                 "接收方已变化，未发送"
             } else if let Some(args) = args {
                 tx.send_modify(|c| {
-                    *c.tools.submissions.entry(to.id.to_string()).or_default() += 1;
-                    if let Some(file) = prepared.take() {
-                        let path = file.persist();
-                        staged_path = Some(path.clone());
-                        c.tools.staged.push(StagedArchive {
-                            path,
-                            device: to.id.to_string(),
-                            task: None,
-                            nonce: None,
-                            submitted: Instant::now(),
-                            complete: false,
-                        })
-                    }
                     c.tools.preparation = None;
                     c.tools.share_note = "正在提交发送任务…".into();
-                    // Once the RPC starts, disconnection no longer proves the files were not sent.
-                    if let Some(pending) = &c.pending_send {
-                        pending.send_modify(|slot| {
-                            slot.take_if(|old| std::sync::Arc::ptr_eq(old, &original));
-                        });
-                    }
-                    c.transfer_inflight = true;
                 });
-                submitted = true;
-                // After the first write attempt a lost reply does not prove the host rejected the ZIP.
-                let mut attempted = false;
                 let confirmed = guarded_call(
                     Devices,
                     pid,
@@ -1779,7 +1755,27 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
                     args,
                     Duration::from_secs(8),
                     || {
-                        attempted = true;
+                        // Only a write attempt makes retry unsafe, even if the reply is lost.
+                        submitted = true;
+                        tx.send_modify(|c| {
+                            *c.tools.submissions.entry(to.id.to_string()).or_default() += 1;
+                            if let Some(file) = prepared.take() {
+                                c.tools.staged.push(StagedArchive {
+                                    path: file.persist(),
+                                    device: to.id.to_string(),
+                                    task: None,
+                                    nonce: None,
+                                    submitted: Instant::now(),
+                                    complete: false,
+                                });
+                            }
+                            if let Some(pending) = &c.pending_send {
+                                pending.send_modify(|slot| {
+                                    slot.take_if(|old| std::sync::Arc::ptr_eq(old, &original));
+                                });
+                            }
+                            c.transfer_inflight = true;
+                        });
                         true
                     },
                 )
@@ -1787,21 +1783,20 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
                 .is_ok();
                 tx.send_if_modified(|c| {
                     c.transfer_inflight = false;
-                    c.transfer_uncertain |= attempted && !confirmed;
+                    c.transfer_uncertain |= submitted && !confirmed;
                     false
                 });
                 if confirmed {
                     "已提交，请查看传输任务"
+                } else if !submitted {
+                    "无法连接互传服务，未发送。请恢复文件选择后重试"
                 } else {
-                    if !attempted && let Some(path) = staged_path {
-                        tx.send_modify(|c| c.tools.staged.retain(|a| a.path != path));
-                        let _ = tokio::task::spawn_blocking(move || archive::remove(&path)).await;
-                    }
                     "结果未确认，请核对任务后再试"
                 }
             } else {
                 "文件已变化，未发送"
             };
+            drop(prepared);
             tx.send_modify(|c| {
                 c.tools.preparation = None;
                 c.tools.preparing_send = false;
@@ -2706,14 +2701,13 @@ mod tests {
         let target = tx.borrow().tools.targets[0].clone();
         let temp = tempfile::tempdir()?;
         std::fs::write(temp.path().join("a.txt"), b"abc")?;
+        let files: std::sync::Arc<[PathBuf]> = [temp.path().to_owned()].into();
+        let pending = watch::channel(Some(files.clone())).0;
+        tx.send_modify(|c| c.pending_send = Some(pending.clone()));
         LOST_REPLY.set(true);
-        handle(
-            Some(7),
-            &tx,
-            Request::Send(target, [temp.path().to_owned()].into()),
-        )
-        .await;
+        handle(Some(7), &tx, Request::Send(target, files)).await;
         LOST_REPLY.set(false);
+        assert!(pending.borrow().is_none());
         assert_eq!(tx.borrow().tools.staged.len(), 1);
         let zip = tx.borrow().tools.staged[0].path.clone();
         assert!(zip.is_file() && tx.borrow().tools.unsent.is_none());
@@ -2729,7 +2723,7 @@ mod tests {
         Ok(())
     }
     #[tokio::test]
-    async fn failed_archive_submission_cleans_staged_entry() -> Result<()> {
+    async fn failed_connection_preserves_selection_without_staging_or_submitting() -> Result<()> {
         let tx = context();
         handle(None, &tx, Request::Share).await;
         let target = tx.borrow().tools.targets[0].clone();
@@ -2741,13 +2735,44 @@ mod tests {
         std::fs::write(&first, b"a")?;
         std::fs::write(&second, b"b")?;
         FAIL.set(true);
-        handle(Some(7), &tx, Request::Send(target, [first, second].into())).await;
-        assert!(tx.borrow().tools.staged.is_empty());
-        assert!(!tx.borrow().transfer_uncertain);
-        assert!(calls("smartshare.midrop.createSendTask").is_empty());
-        assert!(tx.borrow().tools.share_note.contains("结果未确认"));
-        assert!(tx.borrow().tools.unsent.is_none());
+        for files in [vec![first.clone()], vec![first, second]] {
+            let files: std::sync::Arc<[PathBuf]> = files.into();
+            let pending = watch::channel(Some(files.clone())).0;
+            tx.send_modify(|c| c.pending_send = Some(pending.clone()));
+            handle(Some(7), &tx, Request::Send(target.clone(), files.clone())).await;
+            let cache = tx.borrow();
+            assert!(cache.tools.staged.is_empty());
+            assert!(!cache.transfer_uncertain && !cache.transfer_inflight);
+            assert!(calls("smartshare.midrop.createSendTask").is_empty());
+            assert!(cache.tools.share_note.contains("未发送"));
+            assert!(std::sync::Arc::ptr_eq(
+                cache.tools.unsent.as_ref().unwrap(),
+                &files
+            ));
+            assert!(std::sync::Arc::ptr_eq(
+                pending.borrow().as_ref().unwrap(),
+                &files
+            ));
+            assert!(cache.tools.submissions.is_empty() && !cache.tools.transfers_busy());
+        }
         FAIL.set(false);
+        let files = tx.borrow().tools.unsent.clone().unwrap();
+        handle(Some(7), &tx, Request::Send(target, files)).await;
+        assert_eq!(calls("smartshare.midrop.createSendTask").len(), 1);
+        assert!(
+            tx.borrow()
+                .pending_send
+                .as_ref()
+                .unwrap()
+                .borrow()
+                .is_none()
+        );
+        simulate(
+            &tx,
+            "smartshare.midrop.event.createSendTaskResult",
+            json!({"deviceId":123,"taskId":0,"result":301,"fileCount":1}),
+        );
+        assert!(tx.borrow().tools.staged.is_empty());
         Ok(())
     }
     #[test]
