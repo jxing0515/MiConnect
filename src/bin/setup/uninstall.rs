@@ -86,7 +86,7 @@ try {
 (New-Object -ComObject WScript.Shell).Popup($message,0,'MiConnect',0) | Out-Null
 "#;
 
-pub(super) fn run() -> Result<bool> {
+pub(super) fn run(progress: Option<&async_channel::Sender<String>>) -> Result<bool> {
     let exe = std::env::current_exe()?;
     let mode = deploy::inspect().mode;
     let detail = match mode {
@@ -95,6 +95,11 @@ pub(super) fn run() -> Result<bool> {
         Mode::Fresh => "未检测到自管运行时。",
         Mode::Conflict => anyhow::bail!("服务或目录存在冲突，请先在部署与维护中检查运行时。"),
     };
+    if mode != Mode::Owned
+        && let Some(progress) = progress
+    {
+        let _ = progress.force_send("请在卸载确认窗口核对要移除的程序和系统入口。".into());
+    }
     if mode != Mode::Owned && rfd::MessageDialog::new().set_title("卸载 MiConnect")
         .set_description(format!("{detail}\n将删除以下程序及指向它的登录启动项、发送到和右键菜单：\n{}\n\n保留账号、个人文件、缓存及备份。请先退出其他互联客户端。是否继续？",exe.display()))
         .set_buttons(rfd::MessageButtons::YesNo).show() != rfd::MessageDialogResult::Yes {
@@ -106,7 +111,10 @@ pub(super) fn run() -> Result<bool> {
         "请先从托盘退出 MiConnect，再重试。"
     );
     if mode == Mode::Owned {
-        deploy::run(Task::FullUninstall, None, false)?;
+        deploy::run(Task::FullUninstall, None, false, progress)?;
+    }
+    if let Some(progress) = progress {
+        let _ = progress.force_send("正在清理当前程序的系统入口，完成后将自动退出…".into());
     }
     if shell::startup()? == shell::Startup::Enabled {
         shell::set_startup(false)?;

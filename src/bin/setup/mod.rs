@@ -39,6 +39,7 @@ pub(super) fn handle(args: &[String]) -> bool {
             task,
             path.as_deref(),
             args.get(3).is_some_and(|a| a == "--account"),
+            None,
         ) {
             Ok(s) => println!("{s}"),
             Err(e) => {
@@ -49,7 +50,7 @@ pub(super) fn handle(args: &[String]) -> bool {
         return true;
     }
     if flag == Some("--uninstall") {
-        if let Err(e) = uninstall::run() {
+        if let Err(e) = uninstall::run(None) {
             if deploy::cancelled(&e) {
                 return true;
             }
@@ -211,9 +212,10 @@ impl Setup {
             let result = if let Some(ticket) = ticket {
                 deploy::download(&ticket, progress).map(Some)
             } else if task == Task::FullUninstall {
-                uninstall::run().map(|removed| (!removed).then(|| "已取消卸载。".to_string()))
+                uninstall::run(Some(&progress))
+                    .map(|removed| (!removed).then(|| "已取消卸载。".to_string()))
             } else {
-                deploy::run(task, package.as_deref(), account).map(Some)
+                deploy::run(task, package.as_deref(), account, Some(&progress)).map(Some)
             };
             if result.is_ok() && matches!(task, Task::Install | Task::Repair) {
                 uninstall::register();
@@ -223,7 +225,7 @@ impl Setup {
         cx.spawn_in(w, async move |this, cx| {
             while let Ok(status) = updates.recv().await {
                 let _ = this.update_in(cx, |s, _, cx| {
-                    if s.download_ticket.is_some() {
+                    if task != Task::Download || s.download_ticket.is_some() {
                         s.message = status;
                         cx.notify();
                     }
@@ -408,18 +410,17 @@ impl Render for Setup {
                         cx.notify();
                     }))))));
             }
-            return root.child(card().child(heading(task.label())).child(match task {
-                Task::Verify => {
-                    "正在隔离解包、校验签名并生成文件清单。可能需要几分钟，请勿关闭窗口。"
-                }
-                Task::FullUninstall => {
-                    "正在卸载 MiConnect。请确认管理员提示，清理完成后程序将自动退出。"
-                }
-                Task::Install | Task::Repair | Task::Uninstall => {
-                    "请核对管理员授权及操作确认窗口，完成前请勿关闭程序。"
-                }
-                _ => "正在检查服务与安装记录，请稍候。",
-            }));
+            let message = if self.message.is_empty() {
+                "正在检查服务与安装记录，请稍候。".to_owned()
+            } else {
+                self.message.clone()
+            };
+            return root.child(
+                card()
+                    .child(heading(task.label()))
+                    .child(message)
+                    .child("操作完成前请勿关闭窗口。"),
+            );
         }
         if !self.message.is_empty() {
             root = root.child(

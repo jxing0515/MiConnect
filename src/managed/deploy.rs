@@ -513,10 +513,56 @@ pub fn cancelled(error: &anyhow::Error) -> bool {
         == Some(1223)
 }
 
-pub fn run(task: Task, package: Option<&Path>, account: bool) -> Result<String> {
+fn stage_event(stage: &str) -> RawHandle {
+    let name = wide(&format!(
+        r"Local\MiConnect-Deploy-{}-{stage}",
+        std::process::id()
+    ));
+    RawHandle(unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) })
+}
+
+fn report(progress: Option<&async_channel::Sender<String>>, message: &str) {
+    if let Some(progress) = progress {
+        let _ = progress.force_send(message.into());
+    }
+}
+
+// Notifications are optional. Only the process exit and inspection determine success.
+fn follow_stages(
+    process: HANDLE,
+    mut stages: &[(RawHandle, &str)],
+    progress: &async_channel::Sender<String>,
+) {
+    let mut handles = vec![process];
+    handles.extend(stages.iter().map(|(event, _)| event.0));
+    while handles.len() > 1 {
+        let index = unsafe {
+            windows_sys::Win32::System::Threading::WaitForMultipleObjects(
+                handles.len() as u32,
+                handles.as_ptr(),
+                0,
+                u32::MAX,
+            )
+        } as usize;
+        if index == 0 || index >= handles.len() {
+            break;
+        }
+        let _ = progress.force_send(stages[index - 1].1.into());
+        stages = &stages[index..];
+        handles.drain(1..=index);
+    }
+}
+
+pub fn run(
+    task: Task,
+    package: Option<&Path>,
+    account: bool,
+    progress: Option<&async_channel::Sender<String>>,
+) -> Result<String> {
     let pid = std::process::id();
     let mut resolved = None;
     if matches!(task, Task::Verify | Task::Install | Task::Repair) {
+        report(progress, "正在检查安装包、签名和发布者…");
         let file = package
             .map(Path::to_path_buf)
             .or_else(cached_package)
@@ -532,6 +578,9 @@ pub fn run(task: Task, package: Option<&Path>, account: bool) -> Result<String> 
     }
     let package = resolved.as_deref();
     if !task.changes() {
+        if task == Task::Verify {
+            report(progress, "正在隔离解包、检查组件签名并生成文件清单…");
+        }
         return execute(task, package, account, pid, None);
     }
     ensure!(task.allowed(inspect().mode), "部署状态已变化，请重新检查");
@@ -544,8 +593,33 @@ pub fn run(task: Task, package: Option<&Path>, account: bool) -> Result<String> 
         process_created(pid)?,
         u8::from(account)
     );
+    let stages: &[(&str, &str)] = if matches!(task, Task::Uninstall | Task::FullUninstall) {
+        &[
+            ("Check", "正在检查并停止自管服务和宿主…"),
+            ("Remove", "正在注销自管服务…"),
+            ("Cleanup", "正在按清单清理未修改的运行时文件…"),
+        ]
+    } else {
+        &[
+            ("Check", "正在检查现有服务和运行时目录…"),
+            ("Extract", "正在校验并解包原厂组件…"),
+            ("Signatures", "正在检查组件签名并生成文件清单…"),
+            ("Deploy", "正在部署运行时并核对服务注册…"),
+        ]
+    };
+    let events: Vec<_> = stages
+        .iter()
+        .filter(|_| progress.is_some())
+        .map(|(name, message)| (stage_event(name), *message))
+        .filter(|(event, _)| !event.0.is_null())
+        .collect();
+    report(progress, "请确认 Windows 管理员授权…");
     let proc = shell_execute_elevated(&std::env::current_exe()?, &args)?;
     let handle = proc.as_raw_handle() as HANDLE;
+    report(progress, "请在管理员窗口核对操作。确认后请等待维护完成。");
+    if let Some(progress) = progress {
+        follow_stages(handle, &events, progress);
+    }
     let mut code = 0;
     ensure!(
         unsafe { WaitForSingleObject(handle, u32::MAX) } == WAIT_OBJECT
@@ -556,6 +630,7 @@ pub fn run(task: Task, package: Option<&Path>, account: bool) -> Result<String> 
         return Err(io::Error::from_raw_os_error(1223)).context("已取消维护");
     }
     ensure!(code == 0, "维护未完成。请按管理员窗口中的提示处理后重试。");
+    report(progress, "正在复查服务和运行时文件…");
     let state = inspect();
     ensure!(
         if matches!(task, Task::Uninstall | Task::FullUninstall) {
@@ -763,10 +838,19 @@ mod tests {
     }
     #[test]
     fn embedded_runtime_transaction() {
+        let stages = ["Deploy", "Remove", "Cleanup"].map(|name| (stage_event(name), name));
         assert!(
-            run(Task::SelfTest, None, false)
+            run(Task::SelfTest, None, false, None)
                 .unwrap()
                 .contains("transaction tests passed")
         );
+        assert!(stages.iter().all(|(event, _)| event_signaled(event.0)));
+        let (progress, updates) = async_channel::bounded(1);
+        let running = stage_event("MockRunning");
+        follow_stages(running.0, &stages, &progress);
+        assert_eq!(updates.try_recv().unwrap(), "Cleanup");
+        let (exited, _) = &stages[0];
+        follow_stages(exited.0, &stages[1..], &progress);
+        assert!(updates.is_empty());
     }
 }

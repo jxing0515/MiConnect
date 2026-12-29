@@ -407,7 +407,16 @@ function Remove-MafRegistration {
         Remove-Item -LiteralPath $mafKey -Confirm:$false
     }
 }
+function Report-Stage([string]$Name) {
+    if (!$MaintenancePids) {return}
+    # Display only: a missing maintenance window must not interrupt a transaction.
+    try {
+        $event=[Threading.EventWaitHandle]::OpenExisting("Local\MiConnect-Deploy-$($MaintenancePids[0])-$Name",[Security.AccessControl.EventWaitHandleRights]::Modify)
+        try { [void]$event.Set() } finally { $event.Dispose() }
+    } catch {}
+}
 function Install-Payload {
+        Report-Stage Deploy
         $created=@()
         $swapped=$false
         if ($inventory) { [IO.Directory]::Move($root,$backup) }
@@ -428,6 +437,7 @@ function Install-Payload {
         }
 }
 function Uninstall-Payload {
+        Report-Stage Remove
         $removed=@()
         try {
             foreach ($name in $spec.Keys) {
@@ -442,9 +452,11 @@ function Uninstall-Payload {
             foreach ($name in $removed) { if (!(Get-Registration $name)) {Add-OwnedService $name} }
             throw
         }
+        Report-Stage Cleanup
         Clear-OwnedFiles $backup $inventory
 }
 function New-Payload([string]$source,[string]$stage,[string]$payload) {
+        Report-Stage Extract
         $local=Join-Path $stage 'package.exe'
         [IO.File]::Copy($source,$local,$false)
         Assert-XiaomiSignature $local
@@ -461,6 +473,7 @@ function New-Payload([string]$source,[string]$stage,[string]$payload) {
             Expand-Part $service 'vc2015' (Join-Path $payload 'MiService')
         }
         Write-Output "Checking runtime signatures"
+        Report-Stage Signatures
         Assert-Core $payload
         Write-Inventory $payload
 }
@@ -687,6 +700,7 @@ $locked=$false
 try {
     try { $locked=$lock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked=$true }
     if (!$locked) {throw '另一项运行时管理事务尚未完成'}
+    Report-Stage Check
     Assert-Available
     if ($inventory) {
         $null=Get-RuntimeFiles $root
