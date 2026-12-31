@@ -153,9 +153,9 @@ fn disabled(v: &View, op: Op) -> bool {
 
 fn detail_device<'a>(v: &'a View, id: &str) -> Result<&'a Device, &'static str> {
     let mut rows = v.devices.iter().filter(|d| d.id.eq_ignore_ascii_case(id));
-    let d = rows.next().ok_or("设备已不在列表中，请返回刷新")?;
+    let d = rows.next().ok_or("设备已不在列表中，请返回设备列表")?;
     if id.is_empty() || rows.next().is_some() {
-        return Err("无法唯一识别设备，请返回刷新");
+        return Err("无法唯一识别设备，请返回设备列表");
     }
     Ok(d)
 }
@@ -335,24 +335,14 @@ impl Panel {
         }
         if total == 0 {
             let empty = "未发现设备，请检查设备连接";
-            strip = strip
-                .gap_2()
-                .px_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .text_size(px(13.))
-                        .text_color(t.muted())
-                        .child(device_notice(v, self.busy, true, empty).unwrap_or(empty)),
-                )
-                .when(!self.busy, |s| {
-                    s.child(button("刷新").id("empty-refresh").on_click(cx.listener(
-                        |p, _, _, _| {
-                            let _ = p.tx.try_send(Msg::Refresh);
-                        },
-                    )))
-                });
+            strip = strip.gap_2().px_2().child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_size(px(13.))
+                    .text_color(t.muted())
+                    .child(device_notice(v, false, true, empty).unwrap_or(empty)),
+            );
         }
         strip = strip.child(
             div()
@@ -608,7 +598,7 @@ impl Panel {
                         .on_click(cx.listener(move |p, _, _, cx| {
                             let command = Control::Run(l.clone(), op);
                             if !p.can_control(&command) {
-                                p.view.controls.note = "设备状态已变化，请刷新后重试".into();
+                                p.view.controls.note = "设备状态已变化，请稍后重试".into();
                                 cx.notify();
                                 return;
                             }
@@ -847,9 +837,9 @@ impl Panel {
                 let empty = if f == Cast {
                     "暂无支持投屏的平板"
                 } else {
-                    "暂无可用设备，请检查连接后刷新"
+                    "暂无可用设备，请检查连接"
                 };
-                if let Some(message) = device_notice(v, self.busy, count == 0, empty) {
+                if let Some(message) = device_notice(v, false, count == 0, empty) {
                     body = body.child(note(message));
                 }
             }
@@ -884,9 +874,7 @@ impl Panel {
                 .hover(move |d| d.bg(t.hover()))
         };
         if home {
-            let (status, tint) = if self.busy {
-                ("正在刷新…", 0x3484ff)
-            } else if v.failed {
+            let (status, tint) = if v.failed {
                 (
                     if v.devices.is_empty() {
                         "连接异常"
@@ -995,15 +983,6 @@ impl Panel {
                         })),
                 )
                 .child(div().flex_1().child(title(name)));
-        }
-        if devices && self.busy && !home {
-            header = header.child(note("刷新中…"));
-        } else if devices && !self.busy {
-            header = header.child(tool("\u{e72c}").id("refresh").on_click(cx.listener(
-                |p, _, _, _| {
-                    let _ = p.tx.try_send(Msg::Refresh);
-                },
-            )));
         }
         let notices = v.more.notice_count() + v.controls.pad_requests() + v.tools.incoming.len();
         header = header

@@ -25,13 +25,13 @@ fn device_notice(
     if busy {
         Some("正在刷新设备…")
     } else if v.failed && empty {
-        Some("无法读取设备，请刷新重试")
+        Some("无法读取设备，请检查连接")
     } else if v.failed {
         Some("刷新失败，显示上次的设备列表")
     } else if v.updated.is_none() {
         Some("正在查找设备…")
     } else if v.cached == Some(true) && empty {
-        Some("缓存中未找到设备，请刷新")
+        Some("缓存中未找到设备")
     } else if v.cached == Some(true) {
         Some("显示缓存的设备列表")
     } else {

@@ -30,7 +30,8 @@ enum Msg {
     Blur,
     SyncDevices,
     RefreshDevices,
-    Refresh,
+    PanelOpened,
+    PollDevices,
     State(View),
     SendFiles(Vec<PathBuf>),
     OpenMore,
@@ -160,19 +161,17 @@ fn tray(tx: Sender<Msg>) -> Result<tray_icon::TrayIcon> {
         .into_raw();
     let menu = Menu::new();
     let open = MenuItem::with_id("open", "显示 / 收起设备", true, None);
-    let refresh = MenuItem::with_id("refresh", "刷新设备", true, None);
     let notifications = MenuItem::with_id("notifications", "查看互联消息", true, None);
     let settings = MenuItem::with_id("settings", "设置", true, None);
     let setup = MenuItem::with_id("setup", "退出互联并维护运行时…", true, None);
     let exit = MenuItem::with_id("exit", "退出 MiConnect", true, None);
-    menu.append_items(&[&open, &refresh, &notifications, &settings, &setup, &exit])?;
+    menu.append_items(&[&open, &notifications, &settings, &setup, &exit])?;
     let tx2 = tx.clone();
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
         let _ = tx2.try_send(match e.id.as_ref() {
             "settings" => Msg::Settings,
             "setup" => Msg::Setup,
             "exit" => Msg::Quit,
-            "refresh" => Msg::Refresh,
             "notifications" => Msg::OpenMore,
             _ => Msg::Toggle(Instant::now()),
         });
@@ -949,16 +948,20 @@ fn main() {
                                 });
                             }
                         }
-                        Msg::SyncDevices | Msg::RefreshDevices | Msg::Refresh => {
+                        Msg::PanelOpened | Msg::PollDevices if panel.is_none() => continue,
+                        Msg::SyncDevices
+                        | Msg::RefreshDevices
+                        | Msg::PanelOpened
+                        | Msg::PollDevices => {
                             let now = Instant::now();
-                            let automatic = matches!(msg, Msg::SyncDevices);
+                            let automatic = matches!(msg, Msg::SyncDevices | Msg::PollDevices);
                             match request_refresh(&cmd, busy, &mut last_sync, automatic, now, &view)
                             {
                                 Ok(false) => continue,
                                 Ok(true) => busy = true,
                                 Err(()) => view.failed = true,
                             }
-                            if busy && matches!(msg, Msg::Refresh) && view.listening {
+                            if busy && matches!(msg, Msg::PanelOpened) && view.listening {
                                 let _ = cmd.try_send(Action::Control(session::Control::Read));
                             }
                             for w in [panel, settings].into_iter().flatten() {
@@ -1084,6 +1087,18 @@ fn main() {
                                     }
                                     cx.new(|cx| {
                                         if !measuring {
+                                            let poll_tx = events.clone();
+                                            let poll = cx.spawn(async move |_, cx| {
+                                                loop {
+                                                    cx.background_executor()
+                                                        .timer(Duration::from_secs(2))
+                                                        .await;
+                                                    if poll_tx.try_send(Msg::PollDevices).is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                            });
+                                            cx.on_release(move |_, _| drop(poll)).detach();
                                             cx.observe_window_activation(
                                                 w,
                                                 |p: &mut Panel, w, _| {
@@ -1114,7 +1129,7 @@ fn main() {
                             panel = created.ok();
                             if let Some(w) = panel {
                                 // The panel already has the cached view. Never wait for an RPC here.
-                                let _ = tx.try_send(Msg::SyncDevices);
+                                let _ = tx.try_send(Msg::PanelOpened);
                                 if let Some(paths) = pending_files.take() {
                                     let _ = w
                                         .update(cx, |p, _, cx| p.drop_files(paths.into_iter(), cx));
@@ -1180,8 +1195,14 @@ fn request_refresh(
 
 fn sync_due(last: Option<Instant>, now: Instant, view: &View) -> bool {
     // Initial connection already requests a snapshot. A failed session needs a retry.
+    // A disconnected host treats Refresh as a session restart.
+    let interval = if view.failed && !view.listening {
+        15
+    } else {
+        1
+    };
     (view.listening || view.failed || view.updated.is_some())
-        && last.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1))
+        && last.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(interval))
 }
 
 #[cfg(test)]
@@ -1240,6 +1261,8 @@ mod sync_tests {
         assert!(!sync_due(None, now, &view));
         view.failed = true;
         assert!(sync_due(None, now, &view));
+        assert!(!sync_due(Some(now), now + Duration::from_secs(2), &view));
+        assert!(sync_due(Some(now), now + Duration::from_secs(15), &view));
         view.failed = false;
         view.updated = Some(now);
         assert!(sync_due(None, now, &view));
