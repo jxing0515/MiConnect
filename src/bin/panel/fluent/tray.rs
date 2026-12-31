@@ -76,7 +76,7 @@ impl Theme {
             .child(glyph(code, 22.))
     }
 }
-fn screen(kind: &str, large: bool) -> gpui::Div {
+fn screen(kind: &str) -> gpui::Div {
     let (w, h) = match kind {
         "平板" => (48., 33.),
         "电视" => (50., 30.),
@@ -89,13 +89,12 @@ fn screen(kind: &str, large: bool) -> gpui::Div {
             });
         }
     };
-    let k = if large { 2.4 } else { 1. };
     div()
-        .w(px(w * k))
-        .h(px(h * k))
-        .rounded(px(4. * k))
+        .w(px(w))
+        .h(px(h))
+        .rounded(px(4.))
         .border_color(rgb(0x272a32))
-        .border(px(if large { 3. } else { 1.6 }))
+        .border(px(1.6))
         .shadow_sm()
         .bg(linear_gradient(
             160.,
@@ -321,13 +320,7 @@ impl Panel {
                         .h(px(96.))
                         .cursor_pointer()
                         .hover(move |s| s.bg(t.hover()))
-                        .child(
-                            div()
-                                .flex()
-                                .h(px(44.))
-                                .items_center()
-                                .child(screen(d.kind, false)),
-                        )
+                        .child(div().flex().h(px(44.)).items_center().child(screen(d.kind)))
                         .child(
                             div()
                                 .w_full()
@@ -666,20 +659,26 @@ impl Panel {
                     div()
                         .flex_none()
                         .flex()
-                        .flex_col()
                         .items_center()
-                        .gap_2()
-                        .py_1()
-                        .child(screen(d.kind, true))
-                        .child(title(d.name.clone()).w_full().text_center().truncate())
+                        .gap_3()
+                        .py_2()
+                        .child(screen(d.kind).flex_none())
+                        .child(
+                            title(d.name.clone())
+                                .text_size(px(16.))
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate(),
+                        )
                         .child(
                             div()
                                 .flex()
-                                .gap_2()
+                                .gap_1()
                                 .items_center()
-                                .max_w_full()
+                                .flex_none()
+                                .max_w(px(124.))
                                 .rounded(px(12.))
-                                .px_3()
+                                .px_2()
                                 .py_1()
                                 .bg(rgba(0x80808018))
                                 .child(
@@ -688,6 +687,7 @@ impl Panel {
                                 .child(
                                     div()
                                         .min_w(px(0.))
+                                        .truncate()
                                         .text_size(px(12.))
                                         .text_color(t.muted())
                                         .child(status(v, d)),
@@ -757,7 +757,7 @@ impl Panel {
                                 .w(px(52.))
                                 .flex()
                                 .justify_center()
-                                .child(screen(d.kind, false)),
+                                .child(screen(d.kind)),
                         )
                         .child(
                             div()
