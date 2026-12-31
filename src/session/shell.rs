@@ -234,7 +234,7 @@ fn validate(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     );
     Ok(paths)
 }
-fn same_executable(client: &tokio::net::windows::named_pipe::NamedPipeClient) -> Result<()> {
+fn same_executable(client: &tokio::net::windows::named_pipe::NamedPipeClient) -> Result<u32> {
     let mut pid = 0;
     let mut path = vec![0u16; 32768];
     let mut len = path.len() as u32;
@@ -260,11 +260,19 @@ fn same_executable(client: &tokio::net::windows::named_pipe::NamedPipeClient) ->
             .is_some_and(|p| p.eq_ignore_ascii_case(&actual)),
         "send pipe belongs to another application"
     );
-    Ok(())
+    Ok(pid)
 }
 pub fn deliver(paths: Vec<PathBuf>) -> Result<bool> {
-    let paths = validate(paths)?;
-    let bytes = serde_json::to_vec(&paths)?;
+    send_frame(&serde_json::to_vec(&validate(paths)?)?)
+}
+
+const SHOW: &[u8] = b"show";
+
+pub fn show_panel() -> Result<bool> {
+    send_frame(SHOW)
+}
+
+fn send_frame(bytes: &[u8]) -> Result<bool> {
     ensure!(bytes.len() <= MAX, "send selection too large");
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -285,18 +293,29 @@ pub fn deliver(paths: Vec<PathBuf>) -> Result<bool> {
                     Err(error) => return Err(error.into()),
                 }
             };
-            same_executable(&pipe)?;
+            let pid = same_executable(&pipe)?;
+            if bytes == SHOW {
+                // Only grant the verified tray process permission to take foreground focus.
+                unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid)
+                };
+            }
             timeout(Duration::from_secs(3), async {
                 pipe.write_u32(bytes.len() as u32).await?;
-                pipe.write_all(&bytes).await?;
-                ensure!(pipe.read_u8().await? == 1, "send selection rejected");
+                pipe.write_all(bytes).await?;
+                ensure!(pipe.read_u8().await? == 1, "tray request rejected");
                 Ok::<_, anyhow::Error>(true)
             })
             .await
             .context("send pipe timeout")?
         })
 }
-pub fn serve(receive: impl Fn(Vec<PathBuf>) -> bool + Send + 'static) -> bool {
+pub enum TrayRequest {
+    Show,
+    Files(Vec<PathBuf>),
+}
+
+pub fn serve(receive: impl Fn(TrayRequest) -> bool + Send + 'static) -> bool {
     let (ready, started) = std::sync::mpsc::sync_channel(1);
     thread::spawn(move || {
         let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
@@ -320,8 +339,12 @@ pub fn serve(receive: impl Fn(Vec<PathBuf>) -> bool + Send + 'static) -> bool {
                     ensure!(n > 0 && n <= MAX, "invalid send frame");
                     let mut body = vec![0; n];
                     pipe.read_exact(&mut body).await?;
-                    let paths = validate(serde_json::from_slice(&body)?)?;
-                    pipe.write_u8(u8::from(receive(paths))).await?;
+                    let request = if body == SHOW {
+                        TrayRequest::Show
+                    } else {
+                        TrayRequest::Files(validate(serde_json::from_slice(&body)?)?)
+                    };
+                    pipe.write_u8(u8::from(receive(request))).await?;
                     Ok::<_, anyhow::Error>(())
                 })
                 .await;
@@ -385,6 +408,12 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         assert!(serve(move |paths| tx.send(paths).is_ok()));
         assert!(tray_running().unwrap());
+        assert!(deliver(Vec::new()).is_err());
+        assert!(show_panel().unwrap());
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(1)),
+            Ok(TrayRequest::Show)
+        ));
         let clients: Vec<_> = (0..12)
             .map(|i| {
                 std::thread::spawn(move || {
@@ -395,7 +424,13 @@ mod tests {
         for client in clients {
             assert!(client.join().unwrap().unwrap())
         }
-        let entries: std::collections::HashSet<_> = rx.try_iter().flatten().collect();
+        let entries: std::collections::HashSet<_> = rx
+            .try_iter()
+            .flat_map(|request| match request {
+                TrayRequest::Files(paths) => paths,
+                TrayRequest::Show => panic!("unexpected activation"),
+            })
+            .collect();
         assert_eq!(entries.len(), 12);
     }
     #[test]

@@ -25,6 +25,7 @@ mod setup;
 #[derive(Clone)]
 enum Msg {
     Toggle(Instant),
+    Show,
     Close,
     Blur,
     SyncDevices,
@@ -485,26 +486,14 @@ fn main() {
         managed::show_error(&format!("无法切换窗口：{error:#}"));
         std::process::exit(1);
     }
+    let manual = args.len() == 1;
+    if manual && matches!(session::shell::show_panel(), Ok(true)) {
+        return;
+    }
     if setup::handle(&args) {
         return;
     }
     let bare = managed::is_bare_invocation(&raw);
-    let mut managed_guard = None;
-    let mut own = args.iter().any(|s| s == "--own");
-    if bare {
-        match managed::launch_bare() {
-            Ok(guard) => {
-                own = true;
-                managed_guard = Some(guard);
-            }
-            Err(error) => {
-                if !error.is::<managed::ReportedError>() {
-                    managed::show_error(&format!("{error:#}"));
-                }
-                std::process::exit(1);
-            }
-        }
-    }
     let send_files = raw
         .iter()
         .position(|arg| arg == "--send")
@@ -528,9 +517,24 @@ fn main() {
     }
     let measuring = path.is_some() || smoke.is_some();
     let (tx, rx) = async_channel::unbounded::<Msg>();
+    use session::shell::TrayRequest;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // Listen before UAC and service startup so a second click can queue a show request.
+    let ready_for_files = std::sync::Arc::new(AtomicBool::new(!bare));
+    let ready_flag = ready_for_files.clone();
     let send_tx = tx.clone();
-    let serve =
-        move || session::shell::serve(move |paths| send_tx.try_send(Msg::SendFiles(paths)).is_ok());
+    let serve = move || {
+        session::shell::serve(move |request| {
+            let msg = match request {
+                TrayRequest::Show => Msg::Show,
+                TrayRequest::Files(paths) if ready_flag.load(Ordering::Acquire) => {
+                    Msg::SendFiles(paths)
+                }
+                TrayRequest::Files(_) => return false,
+            };
+            send_tx.try_send(msg).is_ok()
+        })
+    };
     if let Some(paths) = send_files {
         match start_for_selection(|| session::shell::deliver(paths.clone()), serve) {
             Ok(false) => return,
@@ -543,8 +547,31 @@ fn main() {
             Ok(true) => {}
         }
         let _ = tx.try_send(Msg::SendFiles(paths));
-    } else {
-        serve();
+    } else if !serve() && bare && !measuring {
+        if manual && !matches!(session::shell::show_panel(), Ok(true)) {
+            managed::show_error("无法唤出 MiConnect，请从系统托盘打开。");
+        }
+        return;
+    }
+    let mut managed_guard = None;
+    let mut own = args.iter().any(|s| s == "--own");
+    if bare {
+        match managed::launch_bare() {
+            Ok(guard) => {
+                own = true;
+                managed_guard = Some(guard);
+            }
+            Err(error) => {
+                if !error.is::<managed::ReportedError>() {
+                    managed::show_error(&format!("{error:#}"));
+                }
+                std::process::exit(1);
+            }
+        }
+    }
+    ready_for_files.store(true, Ordering::Release);
+    if manual {
+        let _ = tx.try_send(Msg::Show);
     }
     let (cmd, commands) = async_channel::unbounded();
     let (ready, done) = mpsc::channel();
@@ -644,7 +671,7 @@ fn main() {
                                 }
                                 pending_files = Some(paths);
                                 dismissed = None;
-                                let _ = tx.try_send(Msg::Toggle(Instant::now()));
+                                let _ = tx.try_send(Msg::Show);
                             }
                         }
                         Msg::Settings | Msg::Features(_) => {
@@ -738,7 +765,7 @@ fn main() {
                             } else {
                                 open_more = true;
                                 dismissed = None;
-                                let _ = tx.try_send(Msg::Toggle(Instant::now()));
+                                let _ = tx.try_send(Msg::Show);
                             }
                         }
                         Msg::BannerClose(version) => {
@@ -810,7 +837,7 @@ fn main() {
                             {
                                 open_clips = request;
                                 dismissed = None;
-                                let _ = tx.try_send(Msg::Toggle(Instant::now()));
+                                let _ = tx.try_send(Msg::Show);
                             }
                             let restored = !view.listening && v.listening;
                             busy = refresh_pending(busy, last_sync, view.listening, &v);
@@ -982,17 +1009,28 @@ fn main() {
                                 let _ = w.update(cx, |_, w, _| w.remove_window());
                             }
                         }
-                        Msg::Toggle(start) => {
-                            if dismissed.take().is_some_and(|t| {
-                                start.saturating_duration_since(t) < Duration::from_millis(160)
-                            }) {
-                                continue;
-                            }
-                            if let Some(w) = panel.take() {
-                                if w.update(cx, |_, w, _| w.remove_window()).is_ok() {
+                        Msg::Show | Msg::Toggle(_) => {
+                            let start = if let Msg::Toggle(start) = msg {
+                                if dismissed.take().is_some_and(|t| {
+                                    start.saturating_duration_since(t) < Duration::from_millis(160)
+                                }) {
                                     continue;
                                 }
-                            }
+                                if let Some(w) = panel.take() {
+                                    if w.update(cx, |_, w, _| w.remove_window()).is_ok() {
+                                        continue;
+                                    }
+                                }
+                                start
+                            } else {
+                                dismissed = None;
+                                if let Some(handle) = panel
+                                    && handle.update(cx, |_, w, _| w.activate_window()).is_ok()
+                                {
+                                    continue;
+                                }
+                                Instant::now()
+                            };
                             let size = size(px(386.), px(548.));
                             let bounds = cx.update(|cx| {
                                 if let Some(display) = cx.primary_display() {
