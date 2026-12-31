@@ -499,6 +499,7 @@ impl Panel {
                 .px_3()
                 .gap_3()
                 .h(px(56.))
+                .flex_grow_1()
                 .items_center()
                 .when(self.view.listening, |s| s.cursor_pointer())
                 .child(icon(code).rounded_full().bg(rgba(0x80808016)))
@@ -707,7 +708,7 @@ impl Panel {
                     );
                 }
                 if n > 0 {
-                    body = body.child(actions);
+                    body = body.min_h(gpui::relative(1.)).child(actions.flex_grow_1());
                 } else if v.listening {
                     body = body.child("当前没有可用的协同操作");
                 }
