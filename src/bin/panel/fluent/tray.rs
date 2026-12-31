@@ -669,16 +669,8 @@ impl Panel {
                         .flex_col()
                         .items_center()
                         .gap_2()
-                        .py_2()
-                        .border_b_1()
-                        .border_color(rgba(0x88888833))
-                        .child(
-                            div()
-                                .h(px(104.))
-                                .flex()
-                                .items_center()
-                                .child(screen(d.kind, true)),
-                        )
+                        .py_1()
+                        .child(screen(d.kind, true))
                         .child(title(d.name.clone()).w_full().text_center().truncate())
                         .child(
                             div()
@@ -715,7 +707,7 @@ impl Panel {
                     );
                 }
                 if n > 0 {
-                    body = body.child(note("设备协同").pl_2()).child(actions);
+                    body = body.child(actions);
                 } else if v.listening {
                     body = body.child("当前没有可用的协同操作");
                 }
