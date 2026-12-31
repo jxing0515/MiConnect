@@ -55,7 +55,7 @@ pub struct Selection {
     pub page: Page,
     pub(crate) route: fluent::Route,
     pub picking: bool,
-    confirm: Option<(String, session::Control)>,
+    confirm: Option<(String, std::rc::Rc<session::Control>)>,
     files: Vec<PathBuf>,
     target: Option<Target>,
     answer: Option<(session::Incoming, bool)>,
@@ -71,6 +71,14 @@ pub struct Selection {
     cast_code: String,
 }
 impl Selection {
+    fn same_confirmation(&self, expected: Option<&std::rc::Rc<session::Control>>) -> bool {
+        match (&self.confirm, expected) {
+            (Some((_, active)), Some(expected)) => std::rc::Rc::ptr_eq(active, expected),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     fn confirm_share(&mut self, question: String, request: Request) {
         self.share_confirm = Some(std::rc::Rc::new((question, request)));
     }
@@ -141,6 +149,18 @@ impl Selection {
             && !self.files.is_empty()
             && self.target.as_ref().is_some_and(|to| online.contains(to))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn replaced_control_confirmation_rejects_old_buttons() {
+    let mut selection = Selection::default();
+    let old = std::rc::Rc::new(session::Control::Read);
+    let current = std::rc::Rc::new(session::Control::Read);
+    selection.confirm = Some(("确认".into(), current.clone()));
+    assert!(!selection.same_confirmation(None));
+    assert!(!selection.same_confirmation(Some(&old)));
+    assert!(selection.same_confirmation(Some(&current)));
 }
 
 #[cfg(test)]
@@ -289,6 +309,17 @@ fn note(text: impl Into<gpui::SharedString>) -> gpui::Div {
     div().text_size(px(12.)).opacity(0.76).child(text.into())
 }
 fn button(text: impl Into<gpui::SharedString>) -> gpui::Div {
+    button_base(text).hover(|s| s.bg(gpui::rgba(0x8ca5c348)))
+}
+
+fn primary_button(text: impl Into<gpui::SharedString>) -> gpui::Div {
+    button_base(text)
+        .bg(rgb(0x0964ce))
+        .text_color(rgb(0xffffff))
+        .hover(|s| s.bg(rgb(0x0755af)))
+}
+
+fn button_base(text: impl Into<gpui::SharedString>) -> gpui::Div {
     div()
         .flex_none()
         .px_3()
@@ -299,7 +330,6 @@ fn button(text: impl Into<gpui::SharedString>) -> gpui::Div {
         .bg(gpui::rgba(0x8ca5c31c))
         .text_size(px(13.))
         .cursor_pointer()
-        .hover(|s| s.bg(gpui::rgba(0x8ca5c348)))
         .child(text.into())
 }
 impl Drop for Panel {
@@ -522,7 +552,13 @@ impl Panel {
             } else if share && self.selection.answer.is_some() {
                 "确认文件请求"
             } else if share {
-                "附近设备"
+                if self.selection.share_confirm.is_some() {
+                    "确认操作"
+                } else if t.incoming.iter().any(|item| t.can_answer(item)) {
+                    "待接收文件"
+                } else {
+                    "选择接收设备"
+                }
             } else {
                 "跨设备历史记录"
             }));
@@ -634,17 +670,13 @@ impl Panel {
                                 },
                             )),
                         )
-                        .child(
-                            button(action)
-                                .id("share-confirm-yes")
-                                .bg(rgb(0x086bd5))
-                                .text_color(rgb(0xffffff))
-                                .on_click(cx.listener(move |p, _, _, cx| {
-                                    p.selection
-                                        .submit_share(&expected, &p.cmd, &mut p.view.tools);
-                                    cx.notify();
-                                })),
-                        ),
+                        .child(primary_button(action).id("share-confirm-yes").on_click(
+                            cx.listener(move |p, _, _, cx| {
+                                p.selection
+                                    .submit_share(&expected, &p.cmd, &mut p.view.tools);
+                                cx.notify();
+                            }),
+                        )),
                 );
             } else if receiver {
                 if t.receiver_name.is_none()
@@ -823,6 +855,7 @@ impl Panel {
                     list = list.child(note(ANSWER_RETRY));
                 }
                 let expected = (item.clone(), *accept);
+                let back = expected.clone();
                 footer = Some(
                     div()
                         .flex()
@@ -830,42 +863,45 @@ impl Panel {
                         .justify_end()
                         .pt_3()
                         .flex_none()
-                        .child(button("返回").id("no").on_click(cx.listener(|p, _, _, cx| {
-                            p.selection.answer = None;
-                            if p.view.tools.share_note == ANSWER_RETRY {
-                                p.view.tools.share_note.clear();
-                            }
-                            cx.notify()
-                        })))
+                        .child(
+                            button("返回")
+                                .id("no")
+                                .on_click(cx.listener(move |p, _, _, cx| {
+                                    if p.selection.answer.as_ref() != Some(&back) {
+                                        return;
+                                    }
+                                    p.selection.answer = None;
+                                    if p.view.tools.share_note == ANSWER_RETRY {
+                                        p.view.tools.share_note.clear();
+                                    }
+                                    cx.notify()
+                                })),
+                        )
                         .when(current, |row| {
-                            row.child(
-                                button(format!("确认{action}"))
-                                    .id("yes")
-                                    .bg(rgb(0x086bd5))
-                                    .text_color(rgb(0xffffff))
-                                    .on_click(cx.listener(move |p, _, _, cx| {
-                                        let tools = &mut p.view.tools;
-                                        if p.selection.answer.as_ref() != Some(&expected)
-                                            || !tools.can_answer(&expected.0)
-                                        {
-                                            return;
-                                        }
-                                        if p.cmd
-                                            .try_send(Action::Tool(Request::Answer(
-                                                expected.0.clone(),
-                                                expected.1,
-                                            )))
-                                            .is_err()
-                                        {
-                                            tools.share_note = ANSWER_RETRY.into();
-                                        } else {
-                                            tools.incoming.retain(|q| q != &expected.0);
-                                            tools.share_note = format!("正在提交{action}请求…");
-                                            p.selection.answer = None;
-                                        }
-                                        cx.notify()
-                                    })),
-                            )
+                            row.child(primary_button(format!("确认{action}")).id("yes").on_click(
+                                cx.listener(move |p, _, _, cx| {
+                                    let tools = &mut p.view.tools;
+                                    if p.selection.answer.as_ref() != Some(&expected)
+                                        || !tools.can_answer(&expected.0)
+                                    {
+                                        return;
+                                    }
+                                    if p.cmd
+                                        .try_send(Action::Tool(Request::Answer(
+                                            expected.0.clone(),
+                                            expected.1,
+                                        )))
+                                        .is_err()
+                                    {
+                                        tools.share_note = ANSWER_RETRY.into();
+                                    } else {
+                                        tools.incoming.retain(|q| q != &expected.0);
+                                        tools.share_note = format!("正在提交{action}请求…");
+                                        p.selection.answer = None;
+                                    }
+                                    cx.notify()
+                                }),
+                            ))
                         }),
                 );
             } else {
@@ -873,30 +909,61 @@ impl Panel {
                 if !t.preparing_send && !t.share_note.is_empty() {
                     list = list.child(note(t.share_note.clone()).flex_none())
                 }
+                let mut has_incoming = false;
                 for (i, item) in t.incoming.iter().enumerate() {
                     if !t.can_answer(item) {
                         continue;
                     }
-                    list = list.child(
-                        note(format!("{} 发来 {} 个文件", item.sender, item.count)).flex_none(),
-                    );
-                    let mut options = div().flex().gap_2().flex_none();
+                    has_incoming = true;
+                    let mut options = fluent::card(self.dark)
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .p_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(item.sender.clone()),
+                                )
+                                .child(note(format!("{} 个文件", item.count))),
+                        );
                     for (accept, id, label) in [(true, "accept", "接收"), (false, "reject", "拒绝")]
                     {
                         let incoming = item.clone();
-                        options = options.child(button(label).id((id, i)).on_click(cx.listener(
-                            move |p, _, _, cx| {
-                                if !p.view.tools.can_answer(&incoming) {
-                                    return;
-                                }
-                                p.selection.answer = Some((incoming.clone(), accept));
-                                cx.notify();
-                            },
-                        )));
+                        options = options.child(
+                            (if accept {
+                                primary_button(label)
+                            } else {
+                                button(label)
+                            })
+                            .id((id, i))
+                            .on_click(cx.listener(
+                                move |p, _, _, cx| {
+                                    if !p.view.tools.can_answer(&incoming) {
+                                        return;
+                                    }
+                                    p.selection.answer = Some((incoming.clone(), accept));
+                                    cx.notify();
+                                },
+                            )),
+                        );
                     }
                     list = list.child(options);
                 }
                 list = list
+                    .when(has_incoming, |l| {
+                        l.child(
+                            div()
+                                .pt_2()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("选择接收设备"),
+                        )
+                    })
                     .child(self.recipient_list(cx))
                     .child(self.payload_card(cx));
                 if let Some(received) = t
@@ -1239,30 +1306,73 @@ impl Panel {
             .flex_col()
             .gap_2()
             .overflow_y_scroll();
-        if let Some((question, _)) = &self.selection.confirm {
-            return div()
+        if let Some((question, expected)) = &self.selection.confirm {
+            let current = self.can_control(expected);
+            let cancel = expected.clone();
+            let expected = expected.clone();
+            let label = match expected.as_ref() {
+                Control::Run(_, op) => op.label(),
+                Control::Utility(_, op) => op.label(),
+                _ => "确认",
+            };
+            return fluent::card(self.dark)
+                .p_4()
                 .flex()
                 .flex_col()
                 .gap_3()
+                .child(note(if current {
+                    "确认设备操作"
+                } else {
+                    "操作已失效"
+                }))
                 .child(question.clone())
+                .when(!current, |body| {
+                    body.child(note("设备或请求已变化，请返回重新选择。"))
+                })
+                .when(current && state.note == ANSWER_RETRY, |body| {
+                    body.child(note(ANSWER_RETRY))
+                })
                 .child(
                     div()
                         .flex()
+                        .justify_end()
                         .gap_2()
-                        .child(button("取消").id("cancel-control").on_click(cx.listener(
-                            |p, _, _, cx| {
-                                p.selection.confirm = None;
-                                cx.notify()
-                            },
-                        )))
-                        .child(button("确认").id("run-control").on_click(cx.listener(
-                            |p, _, _, cx| {
-                                if let Some((_, cmd)) = p.selection.confirm.take() {
-                                    let _ = p.cmd.try_send(Action::Control(cmd));
-                                    cx.notify()
-                                }
-                            },
-                        ))),
+                        .child(
+                            button(if current { "取消" } else { "返回" })
+                                .id("cancel-control")
+                                .on_click(cx.listener(move |p, _, _, cx| {
+                                    if p.selection.same_confirmation(Some(&cancel)) {
+                                        p.selection.confirm = None;
+                                        if p.view.controls.note == ANSWER_RETRY {
+                                            p.view.controls.note.clear();
+                                        }
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .when(current, |row| {
+                            row.child(primary_button(label).id("run-control").on_click(
+                                cx.listener(move |p, _, _, cx| {
+                                    if !p.selection.same_confirmation(Some(&expected)) {
+                                        return;
+                                    }
+                                    if p.can_control(&expected) {
+                                        if p.cmd
+                                            .try_send(Action::Control((*expected).clone()))
+                                            .is_ok()
+                                        {
+                                            if p.view.controls.note == ANSWER_RETRY {
+                                                p.view.controls.note.clear();
+                                            }
+                                            p.selection.confirm = None;
+                                        } else {
+                                            p.view.controls.note = ANSWER_RETRY.into();
+                                        }
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                        }),
                 );
         }
         body =
@@ -1322,7 +1432,7 @@ impl Panel {
                             };
                             p.selection.confirm = Some((
                                 format!("向「{}」请求{}？{}", link.name, op.label(), hint),
-                                Control::Run(link.clone(), op),
+                                Control::Run(link.clone(), op).into(),
                             ));
                             cx.notify();
                         },
@@ -1363,7 +1473,7 @@ impl Panel {
                             };
                             p.selection.confirm = Some((
                                 format!("对「{}」执行{}？{hint}", device.name, op.label()),
-                                Control::Utility(device.clone(), op),
+                                Control::Utility(device.clone(), op).into(),
                             ));
                             cx.notify();
                         },

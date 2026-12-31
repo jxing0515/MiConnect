@@ -270,13 +270,16 @@ impl Panel {
             Some(t) if !targets.contains(t) => "设备已变化，请重新选择".into(),
             Some(t) => t.name.clone(),
         };
-        let mut send = button("确认发送")
-            .id("send-selected")
-            .px_5()
-            .py_3()
-            .text_color(rgb(0xffffff))
-            .bg(rgb(0x086bd5))
-            .hover(|s| s.bg(rgb(0x075bb4)));
+        let mut send = if ready {
+            primary_button("确认发送")
+        } else {
+            button_base("确认发送")
+                .text_color(self.accent())
+                .cursor_default()
+        }
+        .id("send-selected")
+        .px_5()
+        .py_3();
         if ready {
             send = send.on_click(cx.listener(|p, _, _, cx| {
                 if p.view.tools.preparing_send || !p.selection.ready(&p.view.tools.targets) {
@@ -295,11 +298,6 @@ impl Panel {
                     cx.notify();
                 }
             }));
-        } else {
-            send = send
-                .opacity(0.45)
-                .cursor_default()
-                .hover(|s| s.bg(rgb(0x086bd5)));
         }
         div()
             .flex_none()

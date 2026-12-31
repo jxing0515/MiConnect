@@ -241,10 +241,8 @@ impl Controls {
             return;
         };
         if !self.links.iter().any(|l| l.matches(&id))
-            && let Some(link) = devices
-                .iter()
-                .filter_map(parse)
-                .find(|l| !l.phone && l.matches(&id))
+            && let Some(link) = unique(devices.iter().filter_map(parse).filter(|l| l.matches(&id)))
+                .filter(|l| !l.phone)
         {
             self.links.push(link);
         }
@@ -259,7 +257,7 @@ impl Controls {
         else {
             return false;
         };
-        let Some(link) = self.links.iter_mut().find(|l| l.matches(&id)) else {
+        let Some(link) = unique(self.links.iter_mut().filter(|l| l.matches(&id))) else {
             return false;
         };
         let m = if method == "smartshare.padshare.event.*" {
@@ -555,7 +553,7 @@ async fn read_links(owner: Option<u32>, tx: &watch::Sender<Cache>) {
                 && !links.iter().any(|link| previous.matches(&link.id))
         });
         for l in &mut links {
-            if let Some(prev) = c.controls.links.iter().find(|prev| prev.matches(&l.id)) {
+            if let Some(prev) = unique(c.controls.links.iter().filter(|prev| prev.matches(&l.id))) {
                 l.requested = prev.requested.filter(|(op, _)| l.options().contains(op));
                 l.active = prev.active;
                 l.pending = prev.pending;
@@ -595,12 +593,42 @@ async fn read_links(owner: Option<u32>, tx: &watch::Sender<Cache>) {
         });
     }
 }
-fn valid(current: &Link, selected: &Link, op: Operation) -> bool {
-    current.id == selected.id
-        && current.name == selected.name
-        && current.revision == selected.revision
-        && (selected.requested.is_none() || current.requested() == Some(op))
-        && current.options().contains(&op)
+fn unique<T>(mut matches: impl Iterator<Item = T>) -> Option<T> {
+    let item = matches.next()?;
+    matches.next().is_none().then_some(item)
+}
+
+fn unique_device<'a>(data: &'a Value, id: &str) -> Option<&'a Value> {
+    let key = json!({"deviceId": id});
+    let rows = data["devices"].as_array()?;
+    let row = unique(rows.iter().filter(|row| desktop::same(row, &key)))?;
+    unique(rows.iter().filter(|other| desktop::same(row, other)))
+}
+
+impl Controls {
+    pub fn can_confirm(&self, command: &Control) -> bool {
+        match command {
+            Control::Run(link, op) => self.link_index(link, *op).is_some(),
+            Control::Utility(device, op) => self.utility_index(device, *op).is_some(),
+            _ => false,
+        }
+    }
+
+    fn link_index(&self, selected: &Link, op: Operation) -> Option<usize> {
+        let (index, current) = unique(
+            self.links
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| selected.aliases.iter().any(|id| l.matches(id))),
+        )?;
+        (current.id == selected.id
+            && current.name == selected.name
+            && current.revision == selected.revision
+            && current.requested == selected.requested
+            && (selected.requested.is_none() || current.requested() == Some(op))
+            && current.options().contains(&op))
+        .then_some(index)
+    }
 }
 async fn run(
     owner: Option<u32>,
@@ -609,13 +637,14 @@ async fn run(
     op: Operation,
 ) -> Result<()> {
     ensure!(owner.is_some(), "requires owned host");
-    let fresh = catalog(owner).await?;
-    let device = fresh
-        .iter()
-        .find(|l| l.id == selected.id && l.name == selected.name)
-        .context("missing")?;
+    let fresh = rpc(owner, LIST, json!({})).await?;
+    let device = unique_device(&fresh, &selected.id)
+        .and_then(parse)
+        .context("missing or ambiguous")?;
     ensure!(
-        device.phone == selected.phone
+        device.id == selected.id
+            && device.name == selected.name
+            && device.phone == selected.phone
             && device.mouse == selected.mouse
             && device.cast == selected.cast,
         "changed"
@@ -625,14 +654,10 @@ async fn run(
     }
     let mut rev = None;
     tx.send_if_modified(|c| {
-        let Some(l) = c
-            .controls
-            .links
-            .iter_mut()
-            .find(|l| valid(l, &selected, op))
-        else {
+        let Some(index) = c.controls.link_index(&selected, op) else {
             return false;
         };
+        let l = &mut c.controls.links[index];
         l.requested = None;
         l.pending = Some((op, Instant::now()));
         l.revision += 1;
@@ -699,9 +724,10 @@ pub(super) fn dispatch(
     }
     if let Control::Ignore(ref selected) = action {
         tx.send_modify(|c| {
-            if let Some(link) = c.controls.links.iter_mut().find(|l| {
-                l.id == selected.id && l.revision == selected.revision && l.requested.is_some()
-            }) {
+            if let Some(op) = selected.requested()
+                && let Some(index) = c.controls.link_index(selected, op)
+            {
+                let link = &mut c.controls.links[index];
                 link.requested = None;
                 link.revision += 1;
                 link.note = "已忽略平板请求".into();
@@ -851,6 +877,30 @@ mod tests {
                 .map(|(_, p)| p.clone())
                 .collect()
         })
+    }
+    #[tokio::test]
+    async fn ambiguous_link_never_submits_a_control() {
+        let data = json!({"devices":[{"deviceId":"A","features":[3]},{"idHash":"a"}]});
+        assert!(unique_device(&data, "A").is_none());
+        let shared = json!({"devices":[{"deviceId":"A","idHash":"B"},{"deviceId":"b"}]});
+        assert!(unique_device(&shared, "A").is_none());
+        let tx = session();
+        read_links(Some(7), &tx).await;
+        let selected = tx.borrow().controls.links[0].clone();
+        let command = Control::Run(selected.clone(), Desktop);
+        assert!(tx.borrow().controls.can_confirm(&command));
+        tx.send_modify(|c| {
+            let mut other = selected.clone();
+            other.name = "另一台手机".into();
+            c.controls.links.push(other);
+            assert!(!c.controls.event(
+                "smartshare.desktop.event.deviceScreenShareOpened",
+                &json!({"idHash":"H","state":1})
+            ));
+        });
+        assert!(!tx.borrow().controls.can_confirm(&command));
+        assert!(run(Some(7), &tx, selected, Desktop).await.is_err());
+        assert!(calls("smartshare.desktop.open").is_empty());
     }
     #[tokio::test]
     async fn phone_requires_callback_and_matches_alias() -> Result<()> {

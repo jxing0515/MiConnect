@@ -193,6 +193,24 @@ impl UtilityDevice {
 }
 
 impl Controls {
+    pub(super) fn utility_index(
+        &self,
+        selected: &UtilityDevice,
+        op: UtilityOperation,
+    ) -> Option<usize> {
+        let (index, current) = unique(
+            self.utilities
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| d.same(selected)),
+        )?;
+        (current.id == selected.id
+            && current.name == selected.name
+            && current.revision == selected.revision
+            && current.options().contains(&op))
+        .then_some(index)
+    }
+
     pub(in crate::session) fn sync_utilities(&mut self, catalog: &[Value], connections: &[Value]) {
         let mut devices = Vec::new();
         for item in catalog.iter().chain(
@@ -204,7 +222,7 @@ impl Controls {
                 continue;
             };
             device.online = connections.iter().any(|other| desktop::same(item, other));
-            if let Some(old) = self.utilities.iter().find(|old| old.same(&device)) {
+            if let Some(old) = unique(self.utilities.iter().filter(|old| old.same(&device))) {
                 if device.ring.is_some() {
                     device.ring = old.ring.or(device.ring);
                 }
@@ -239,7 +257,11 @@ impl Controls {
         else {
             return false;
         };
-        let Some(device) = self.utilities.iter_mut().find(|device| device.matches(&id)) else {
+        let Some(device) = unique(
+            self.utilities
+                .iter_mut()
+                .filter(|device| device.matches(&id)),
+        ) else {
             return false;
         };
         let status = string(&params["status"]);
@@ -307,11 +329,9 @@ pub(super) async fn run_utility(
 ) -> Result<()> {
     ensure!(owner.is_some(), "requires owned host");
     let fresh = rpc(owner, LIST, json!({})).await?;
-    let devices = fresh["devices"].as_array().context("devices")?;
-    let verified = devices
-        .iter()
-        .filter_map(UtilityDevice::parse)
-        .filter(|device| {
+    let verified = unique_device(&fresh, &selected.id)
+        .and_then(UtilityDevice::parse)
+        .is_some_and(|device| {
             device.id == selected.id
                 && device.name == selected.name
                 && if op.is_ring() {
@@ -319,20 +339,14 @@ pub(super) async fn run_utility(
                 } else {
                     device.hotspot.is_some()
                 }
-        })
-        .count()
-        == 1;
+        });
     ensure!(verified, "device capability changed");
     let mut revision = None;
     tx.send_if_modified(|c| {
-        let Some(current) = c.controls.utilities.iter_mut().find(|device| {
-            device.id == selected.id
-                && device.name == selected.name
-                && device.revision == selected.revision
-                && device.options().contains(&op)
-        }) else {
+        let Some(index) = c.controls.utility_index(&selected, op) else {
             return false;
         };
+        let current = &mut c.controls.utilities[index];
         let Some(state) = current.state_mut(op) else {
             return false;
         };
@@ -384,8 +398,11 @@ mod tests {
         });
         let first = tx.borrow().controls.utilities[0].clone();
         assert_eq!(first.options(), vec![Ring, Hotspot]);
+        let command = Control::Utility(first.clone(), Ring);
+        assert!(tx.borrow().controls.can_confirm(&command));
         assert!(run_utility(None, &tx, first.clone(), Ring).await.is_err());
         run_utility(Some(7), &tx, first.clone(), Ring).await?;
+        assert!(!tx.borrow().controls.can_confirm(&command));
         assert!(run_utility(Some(7), &tx, first, Ring).await.is_err());
         tx.send_modify(|c| {
             assert!(c.controls.utility_event(

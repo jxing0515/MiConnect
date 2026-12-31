@@ -68,7 +68,7 @@ impl Theme {
     }
     fn circle(self, code: &'static str) -> gpui::Div {
         self.tile()
-            .size(px(54.))
+            .size(px(46.))
             .rounded_full()
             .flex()
             .items_center()
@@ -89,7 +89,7 @@ fn screen(kind: &str, large: bool) -> gpui::Div {
             });
         }
     };
-    let k = if large { 2.7 } else { 1. };
+    let k = if large { 1.55 } else { 1. };
     div()
         .w(px(w * k))
         .h(px(h * k))
@@ -103,17 +103,20 @@ fn screen(kind: &str, large: bool) -> gpui::Div {
             linear_color_stop(rgb(0xffe6c6), 1.),
         ))
 }
+fn only<T>(mut rows: impl Iterator<Item = T>) -> Option<T> {
+    let first = rows.next()?;
+    rows.next().is_none().then_some(first)
+}
+
 fn status(v: &View, d: &Device) -> String {
-    let mut text = v
-        .controls
-        .links
-        .iter()
-        .find(|l| l.matches(&d.id))
+    let mut text = only(v.controls.links.iter().filter(|l| l.matches(&d.id)))
         .map(|l| l.note.as_str())
         .filter(|s| !matches!(*s, "" | "等待平板事件" | "未连接"))
         .unwrap_or(if d.connected { "在线" } else { "待确认" })
         .to_string();
-    if let Some(b) = d.battery {
+    if let Some(b @ 0..=100) = d.battery
+        && d.connected
+    {
         text = format!("{b}%  ·  {text}");
     }
     text
@@ -148,7 +151,31 @@ fn disabled(v: &View, op: Op) -> bool {
         .any(|t| !t.enabled && matches!(&t.kind,session::ToggleKind::Feature(k) if k==key))
 }
 
+fn detail_device<'a>(v: &'a View, id: &str) -> Result<&'a Device, &'static str> {
+    let mut rows = v.devices.iter().filter(|d| d.id.eq_ignore_ascii_case(id));
+    let d = rows.next().ok_or("设备已不在列表中，请返回刷新")?;
+    if id.is_empty() || rows.next().is_some() {
+        return Err("无法唯一识别设备，请返回刷新");
+    }
+    Ok(d)
+}
+
 impl Panel {
+    pub(crate) fn can_control(&self, command: &Control) -> bool {
+        if !self.view.listening || !self.view.controls.can_confirm(command) {
+            return false;
+        }
+        if self.selection.page != Page::Devices {
+            return true;
+        }
+        only(self.view.devices.iter().filter(|d| match command {
+            Control::Run(l, _) => l.matches(&d.id),
+            Control::Utility(u, _) => u.matches(&d.id),
+            _ => false,
+        }))
+        .is_some()
+    }
+
     fn route(&mut self, to: Route, cx: &mut Context<Self>) {
         if matches!(to, Route::Home | Route::List(_)) {
             let _ = self.tx.try_send(Msg::SyncDevices);
@@ -192,15 +219,17 @@ impl Panel {
                     .into_iter()
                     .find(|op| f.accepts(*op) && matches!(op, Op::Desktop | Op::Mouse))
                 && !disabled(&self.view, op)
-                && let Some(d) = self
-                    .view
-                    .devices
-                    .iter()
-                    .find(|d| d.connected && l.matches(&d.id))
+                && let Some(d) = only(self.view.devices.iter().filter(|d| l.matches(&d.id)))
+                && d.connected
+                && self.view.controls.can_confirm(&Control::Run(l.clone(), op))
             {
-                let _ = self
+                if self
                     .cmd
-                    .try_send(Action::Control(Control::Run(l.clone(), op)));
+                    .try_send(Action::Control(Control::Run(l.clone(), op)))
+                    .is_err()
+                {
+                    self.view.controls.note = ANSWER_RETRY.into();
+                }
                 self.route(Route::Detail(d.id.clone(), None), cx);
                 return;
             }
@@ -225,27 +254,43 @@ impl Panel {
                     .justify_center()
                     .gap_3()
                     .cursor_pointer()
-                    .hover(move |d| d.bg(t.hover()))
+                    .hover(move |d| d.bg(if cast { t.hover() } else { rgb(0x0755af) }))
                     .when(!cast, |d| {
                         d.bg(linear_gradient(
                             115.,
                             linear_color_stop(rgb(0x1087fa), 0.),
-                            linear_color_stop(rgb(0x0765ef), 1.),
+                            linear_color_stop(rgb(0x064cb8), 1.),
                         ))
                         .text_color(rgb(0xffffff))
                         .border_0()
-                        .hover(|d| d.bg(rgb(0x0864de)))
                     })
                     .child(glyph(code, 23.))
                     .child(
                         div()
-                            .text_size(px(17.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(label),
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(16.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .when(cast, |s| s.text_color(t.muted()))
+                                    .child(if cast {
+                                        "平板与电视".to_owned()
+                                    } else if !v.tools.incoming.is_empty() {
+                                        format!("{} 个待接收", v.tools.incoming.len())
+                                    } else if !self.selection.files.is_empty() {
+                                        format!("{} 项待发送", self.selection.files.len())
+                                    } else {
+                                        "拖入文件发送".to_owned()
+                                    }),
+                            ),
                     )
-                    .when(!cast && !v.tools.incoming.is_empty(), |b| {
-                        b.child(format!("({})", v.tools.incoming.len()))
-                    })
                     .on_click(cx.listener(move |p, _, _, cx| {
                         if cast {
                             p.route(Route::List(Cast), cx)
@@ -255,14 +300,11 @@ impl Panel {
                     })),
             );
         }
-        let mut strip = t.tile().flex().items_center().h(px(114.)).px_2();
-        for (i, d) in v
-            .devices
-            .iter()
-            .filter(|d| !d.id.is_empty())
-            .take(3)
-            .enumerate()
-        {
+        let devices = v.devices.iter().filter(|d| !d.id.is_empty());
+        let total = devices.clone().count();
+        let online = devices.clone().filter(|d| d.connected).count();
+        let mut strip = div().flex().items_center().h(px(100.));
+        for (i, d) in devices.take(3).enumerate() {
             let id = d.id.clone();
             strip =
                 strip.child(
@@ -276,7 +318,7 @@ impl Panel {
                         .justify_center()
                         .gap_1()
                         .rounded(px(12.))
-                        .h(px(102.))
+                        .h(px(96.))
                         .cursor_pointer()
                         .hover(move |s| s.bg(t.hover()))
                         .child(
@@ -309,43 +351,62 @@ impl Panel {
                         })),
                 );
         }
-        if v.devices.iter().all(|d| d.id.is_empty()) {
-            let empty = "暂无可用设备，请刷新重试";
-            strip = strip.child(
-                div()
-                    .flex_1()
-                    .pl_3()
-                    .text_color(t.muted())
-                    .child(device_notice(v, self.busy, true, empty).unwrap_or(empty)),
-            );
-        }
-        strip = strip.child(
-            div()
-                .id("all")
-                .w(px(64.))
-                .h(px(102.))
-                .justify_center()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap_1()
-                .cursor_pointer()
-                .rounded(px(10.))
-                .hover(move |d| d.bg(t.hover()))
-                .child(icon("\u{e712}").h(px(44.)))
-                .child(div().text_size(px(12.)).child("全部设备"))
+        if total == 0 {
+            let empty = "未发现设备，请检查设备连接";
+            strip = strip
+                .gap_2()
+                .px_2()
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(13.))
                         .text_color(t.muted())
-                        .child(format!(
-                            "{} 台",
-                            v.devices.iter().filter(|d| !d.id.is_empty()).count()
-                        )),
+                        .child(device_notice(v, self.busy, true, empty).unwrap_or(empty)),
                 )
-                .on_click(cx.listener(|p, _, _, cx| p.route(Route::List(All), cx))),
-        );
-        let mut grid = div().flex().flex_col().gap_4().flex_none();
+                .when(!self.busy, |s| {
+                    s.child(button("刷新").id("empty-refresh").on_click(cx.listener(
+                        |p, _, _, _| {
+                            let _ = p.tx.try_send(Msg::Refresh);
+                        },
+                    )))
+                });
+        }
+        let directory = t
+            .tile()
+            .flex()
+            .flex_col()
+            .p_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .px_2()
+                    .h(px(28.))
+                    .gap_2()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("我的设备"))
+                    .when(total > 0 && !v.failed && v.cached != Some(true), |row| {
+                        row.child(note(format!("{online} 台在线")))
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("all")
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .py_1()
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .text_color(rgb(if t.0 { 0x99d3ff } else { 0x0058ac }))
+                            .hover(|s| s.underline())
+                            .child(format!("全部设备 ({total})"))
+                            .child(glyph("\u{e76c}", 10.))
+                            .on_click(cx.listener(|p, _, _, cx| p.route(Route::List(All), cx))),
+                    ),
+            )
+            .child(strip);
+        let mut grid = div().flex().flex_col().gap_3().flex_none();
         let items = [
             ("\u{e8ea}", "妙享桌面", Some(Desktop)),
             ("\u{e701}", "网络协同", Some(Network)),
@@ -382,14 +443,22 @@ impl Panel {
                         .flex()
                         .flex_col()
                         .items_center()
-                        .gap_2()
+                        .gap_1()
+                        .rounded(px(12.))
+                        .py_1()
                         .cursor_pointer()
+                        .hover(move |s| s.bg(t.hover()))
                         .child(
                             t.circle(code)
-                                .when(active, |d| d.bg(rgb(0x1475f7)).text_color(rgb(0xffffff)))
-                                .hover(move |d| {
-                                    d.bg(if active { rgb(0x1266d5) } else { t.hover() })
-                                }),
+                                .when(active, |d| d.bg(rgb(0x0964ce)).text_color(rgb(0xffffff)))
+                                .when(
+                                    label == "设备协同" && v.controls.pad_requests() > 0,
+                                    |d| {
+                                        d.relative().child(
+                                            dot(0x1676f3).absolute().top(px(2.)).right(px(2.)),
+                                        )
+                                    },
+                                ),
                         )
                         .child(div().text_size(px(13.)).child(label))
                         .on_click(cx.listener(move |p, _, _, cx| {
@@ -411,10 +480,10 @@ impl Panel {
         div()
             .flex()
             .flex_col()
-            .gap_4()
+            .gap_3()
             .child(buttons)
-            .child(strip)
-            .child(grid.pt_2())
+            .child(directory)
+            .child(grid)
     }
 
     fn device_actions(
@@ -425,6 +494,9 @@ impl Panel {
         cx: &mut Context<Self>,
     ) -> (gpui::Div, usize) {
         let inline = f != All;
+        if detail_device(&self.view, &d.id).is_err() {
+            return (div(), 0);
+        }
         let mut group = div()
             .flex()
             .gap_2()
@@ -461,13 +533,13 @@ impl Panel {
                 .child(div().flex_1().child(caption))
         };
         let hover = if inline { rgba(0x529aff38) } else { t.hover() };
-        if let Some(u) = self
-            .view
-            .controls
-            .utilities
-            .iter()
-            .find(|u| u.matches(&d.id))
-        {
+        if let Some(u) = only(
+            self.view
+                .controls
+                .utilities
+                .iter()
+                .filter(|u| u.matches(&d.id)),
+        ) {
             for op in u.options().into_iter().filter(|o| f.utility(*o)) {
                 let u = u.clone();
                 count += 1;
@@ -502,14 +574,14 @@ impl Panel {
                             };
                             p.selection.confirm = Some((
                                 format!("对「{}」执行{}？{hint}", u.name, op.label()),
-                                Control::Utility(u.clone(), op),
+                                Control::Utility(u.clone(), op).into(),
                             ));
                             cx.notify();
                         })),
                 );
             }
         }
-        if let Some(l) = self.view.controls.links.iter().find(|l| l.matches(&d.id)) {
+        if let Some(l) = only(self.view.controls.links.iter().filter(|l| l.matches(&d.id))) {
             if l.requested().is_some() && matches!(f, All | Cast | Mouse) {
                 return (
                     group.child(
@@ -562,14 +634,20 @@ impl Panel {
                         })
                         .when(active, |b| b.bg(rgb(0x126ff1)).text_color(rgb(0xffffff)))
                         .hover(move |b| b.bg(if active { rgb(0x115dda) } else { hover }))
-                        .on_click(cx.listener(move |p, _, _, _| {
+                        .on_click(cx.listener(move |p, _, _, cx| {
+                            let command = Control::Run(l.clone(), op);
+                            if !p.can_control(&command) {
+                                p.view.controls.note = "设备状态已变化，请刷新后重试".into();
+                                cx.notify();
+                                return;
+                            }
                             if off {
                                 let _ = p.tx.try_send(Msg::Features(Panel::toggle_group(
                                     &session::ToggleKind::DesktopTaskbar,
                                 )));
-                            } else {
-                                let _ =
-                                    p.cmd.try_send(Action::Control(Control::Run(l.clone(), op)));
+                            } else if p.cmd.try_send(Action::Control(command)).is_err() {
+                                p.view.controls.note = ANSWER_RETRY.into();
+                                cx.notify();
                             }
                         })),
                 );
@@ -587,51 +665,73 @@ impl Panel {
         match &self.selection.route {
             Route::Home => return self.home(t, cx),
             Route::Detail(id, _) => {
-                let Some(d) = v.devices.iter().find(|d| d.id == *id) else {
-                    return body.child("设备已离线，请返回刷新");
+                let d = match detail_device(v, id) {
+                    Ok(d) => d,
+                    Err(message) => {
+                        return body.child(
+                            t.tile()
+                                .p_4()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .child(message)
+                                .child(button("返回设备列表").id("recover-device").on_click(
+                                    cx.listener(|p, _, _, cx| {
+                                        p.route(Route::List(All), cx);
+                                    }),
+                                )),
+                        );
+                    }
                 };
                 body = body.child(
-                    div()
-                        .flex_none()
+                    t.tile()
                         .flex()
-                        .flex_col()
                         .items_center()
-                        .gap_2()
-                        .py_4()
-                        .border_b_1()
-                        .border_color(rgba(0x88888833))
+                        .p_4()
+                        .gap_3()
                         .child(
                             div()
-                                .h(px(120.))
+                                .w(px(80.))
+                                .flex_none()
                                 .flex()
-                                .items_center()
+                                .justify_center()
                                 .child(screen(d.kind, true)),
                         )
-                        .child(title(d.name.clone()).w_full().text_center().truncate())
                         .child(
                             div()
+                                .flex_1()
+                                .min_w(px(0.))
                                 .flex()
-                                .gap_2()
-                                .items_center()
-                                .max_w_full()
-                                .rounded(px(12.))
-                                .px_3()
-                                .py_1()
-                                .bg(rgba(0x80808018))
-                                .child(
-                                    dot(if d.connected { 0x16ac78 } else { 0x969ba5 }).flex_none(),
-                                )
+                                .flex_col()
+                                .gap_1()
+                                .child(note(if d.pinned {
+                                    format!("{} · 已置顶", d.kind)
+                                } else {
+                                    d.kind.to_owned()
+                                }))
+                                .child(title(d.name.clone()).truncate())
                                 .child(
                                     div()
-                                        .min_w(px(0.))
-                                        .text_size(px(12.))
-                                        .text_color(t.muted())
-                                        .child(status(v, d)),
+                                        .flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            dot(if d.connected { 0x16ac78 } else { 0x969ba5 })
+                                                .flex_none(),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .text_size(px(12.))
+                                                .text_color(t.muted())
+                                                .child(status(v, d)),
+                                        ),
                                 ),
                         ),
                 );
                 let (actions, n) = self.device_actions(d, All, t, cx);
-                if let Some(u) = v.controls.utilities.iter().find(|u| u.matches(&d.id))
+                if let Some(u) = only(v.controls.utilities.iter().filter(|u| u.matches(&d.id)))
                     && v.listening
                     && u.has_activity()
                 {
@@ -842,6 +942,7 @@ impl Panel {
             } else {
                 ("正在连接", 0x999999)
             };
+
             header = header
                 .child(
                     t.circle("\u{e77b}")
@@ -885,14 +986,36 @@ impl Panel {
                     Page::More => self.selection.more_section.title(),
                 },
                 Route::List(f) => f.title(),
-                Route::Detail(..) => "融合设备中心",
+                Route::Detail(..) => "设备详情",
             };
+            let confirmation = self.selection.confirm.as_ref().map(|(_, cmd)| cmd.clone());
+            let answer = self.selection.answer.clone();
+            let share = self.selection.share_confirm.clone();
             header = header
                 .child(
                     tool("\u{e72b}")
                         .id("back")
-                        .on_click(cx.listener(|p, _, _, cx| {
-                            if p.selection.confirm.take().is_some()
+                        .on_click(cx.listener(move |p, _, _, cx| {
+                            if !p.selection.same_confirmation(confirmation.as_ref()) {
+                                return;
+                            }
+                            if p.selection.answer != answer {
+                                return;
+                            }
+                            if let Some(expected) = &share {
+                                if !p.selection.confirming(expected) {
+                                    return;
+                                }
+                                p.selection.share_confirm = None;
+                            } else if p.selection.share_confirm.is_some() {
+                                return;
+                            }
+                            if share.is_some() || p.selection.answer.take().is_some() {
+                                if p.view.tools.share_note == ANSWER_RETRY {
+                                    p.view.tools.share_note.clear();
+                                }
+                                cx.notify();
+                            } else if p.selection.confirm.take().is_some()
                                 || p.selection.more_confirm.take().is_some()
                                 || p.selection.clip_delete.take().is_some()
                                 || p.selection.clip_paste.take().is_some()
@@ -992,11 +1115,22 @@ mod tests {
             pinned: false,
         };
         assert_eq!(short_name(&d), "K50");
+        let mut v = View::default();
+        assert!(detail_device(&v, "id").is_err());
+        v.devices.push(d.clone());
+        assert!(detail_device(&v, "id").is_ok());
+        v.devices.push(Device {
+            id: "ID".into(),
+            ..d.clone()
+        });
+        assert!(detail_device(&v, "id").is_err());
+        assert_eq!(status(&v, &d), "待确认");
         assert_eq!(device_hint(&d), "待确认");
         d.connected = true;
         assert_eq!(device_hint(&d), "88%");
         d.battery = Some(255);
         assert_eq!(device_hint(&d), "在线");
+        assert_eq!(status(&v, &d), "在线");
     }
     #[test]
     fn quick_lists_keep_start_and_stop_together() {
