@@ -108,6 +108,24 @@ fn only<T>(mut rows: impl Iterator<Item = T>) -> Option<T> {
     rows.next().is_none().then_some(first)
 }
 
+fn connection_status(v: &View) -> (String, u32) {
+    if v.failed {
+        return ("无法更新设备状态".into(), 0xe38039);
+    }
+    if v.stopped > 0 {
+        return ("部分服务未运行".into(), 0xe38039);
+    }
+    match v.connected_count {
+        Some(0) => ("暂无设备连接".into(), 0x969ba5),
+        Some(n) => (format!("已连接 {n} 台设备"), 0x16ac78),
+        None if v.updated.is_some() => {
+            let count = v.devices.iter().filter(|d| !d.id.is_empty()).count();
+            (format!("设备列表 · {count} 台"), 0x969ba5)
+        }
+        None => ("正在查找设备…".into(), 0x969ba5),
+    }
+}
+
 fn status(v: &View, d: &Device) -> String {
     let mut text = only(v.controls.links.iter().filter(|l| l.matches(&d.id)))
         .map(|l| l.note.as_str())
@@ -874,30 +892,16 @@ impl Panel {
                 .hover(move |d| d.bg(t.hover()))
         };
         if home {
-            let (status, tint) = if v.failed {
-                (
-                    if v.devices.is_empty() {
-                        "连接异常"
-                    } else {
-                        "刷新失败，显示上次列表"
-                    },
-                    0xe38039,
-                )
-            } else if v.stopped > 0 {
-                ("部分服务未运行", 0xe38039)
-            } else if v.cached == Some(true) {
-                ("显示缓存的设备列表", 0x3484ff)
-            } else if v.listening {
-                ("互联服务运行中", 0x20b578)
-            } else if v.updated.is_some() {
-                ("共存模式", 0x3484ff)
-            } else {
-                ("正在连接", 0x999999)
+            let (status, tint) = connection_status(v);
+            let computer = std::env::var("COMPUTERNAME").unwrap_or_default();
+            let name = match computer.trim() {
+                "" => "此电脑",
+                name => name,
             };
 
             header = header
                 .child(
-                    t.circle("\u{e77b}")
+                    t.circle("\u{e770}")
                         .size(px(44.))
                         .bg(rgb(0x1676f3))
                         .text_color(rgb(0xffffff)),
@@ -907,16 +911,7 @@ impl Panel {
                         .flex_1()
                         .pl_2()
                         .min_w(px(0.))
-                        .child(
-                            title(
-                                v.more
-                                    .account
-                                    .name
-                                    .clone()
-                                    .unwrap_or_else(|| "MiConnect".into()),
-                            )
-                            .truncate(),
-                        )
+                        .child(title(name.to_owned()).w_full().truncate())
                         .child(
                             div()
                                 .flex()
@@ -1046,6 +1041,20 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn home_uses_live_connections_even_with_a_cached_catalog() {
+        let mut v = View {
+            cached: Some(true),
+            connected_count: Some(2),
+            ..Default::default()
+        };
+        assert_eq!(connection_status(&v).0, "已连接 2 台设备");
+        v.connected_count = Some(0);
+        assert_eq!(connection_status(&v).0, "暂无设备连接");
+        v.failed = true;
+        assert_eq!(connection_status(&v).0, "无法更新设备状态");
+    }
+
     #[test]
     fn device_hint_omits_stale_or_invalid_battery() {
         let mut d = Device {

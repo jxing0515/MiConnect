@@ -28,6 +28,7 @@ pub struct View {
     pub controls: Controls,
     pub more: MoreState,
     pub devices: Vec<Device>,
+    pub connected_count: Option<usize>,
     pub listening: bool,
     pub cached: Option<bool>,
     pub updated: Option<Instant>,
@@ -121,6 +122,10 @@ impl View {
         }
         devices.sort_by_key(|device| !device.pinned);
         Self {
+            connected_count: c
+                .connections
+                .as_ref()
+                .map(|_| devices.iter().filter(|d| d.connected).count()),
             devices,
             tools: c.tools.clone(),
             stopped: c.services.stopped(),
@@ -371,9 +376,11 @@ mod tests {
     fn connection_alias_and_disconnect() -> Result<()> {
         let mut c = Cache::default();
         c.update(LIST,&json!({"devicesAreCached":true,"devices":[{"id":"A","idHash":"XYZ","name":"test","deviceType":1}]}),0)?;
+        assert_eq!(View::from_cache(&c, true, false).connected_count, None);
         c.update(CONNECTION, &json!({"devices":[{"deviceId":"xyz"}]}), 0)?;
         let view = View::from_cache(&c, true, false);
         assert_eq!(view.devices.len(), 1);
+        assert_eq!(view.connected_count, Some(1));
         assert!(view.devices[0].connected);
         assert_eq!(view.devices[0].name, "test");
         c.update(CONNECTION, &json!({"devices":[]}), 0)?;
@@ -389,6 +396,7 @@ mod tests {
         assert_eq!(view.devices[1].name, "离线常用");
         assert!(view.devices[1].pinned);
         assert!(!view.devices[1].connected);
+        assert_eq!(view.connected_count, Some(0));
         Ok(())
     }
 }
