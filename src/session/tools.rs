@@ -166,6 +166,9 @@ pub struct TransferTask {
     id: Option<TransferId>,
     peers: std::sync::Arc<[TransferId]>,
     pub label: String,
+    pub heading: String,
+    pub status: &'static str,
+    pub failed: bool,
     pub progress: Option<(u64, u64)>,
     pub active: bool,
     pub cancelling: bool,
@@ -531,7 +534,7 @@ fn task_rows(status: &Value, progress: &Value) -> Vec<TransferTask> {
         .take(30)
         .map(|s| {
             let state = task_state(s);
-            let label = labels.get(state).unwrap_or(&"状态未知");
+            let status = labels.get(state).copied().unwrap_or("状态未知");
             let id = TransferId::parse(s);
             let name = s["task"]["deviceName"].as_str().unwrap_or("互传任务");
             let direction = match id.as_ref().and_then(|id| id.direction) {
@@ -539,18 +542,20 @@ fn task_rows(status: &Value, progress: &Value) -> Vec<TransferTask> {
                 Some(1) => "来自 ",
                 _ => "",
             };
-            let mut row = format!("{direction}{name} · {label}");
-            if let Some(id) = &id {
-                row.push_str(&format!(" · 任务 {}", id.task));
-            }
+            let heading = format!("{direction}{name}");
+            let row = format!("{heading} · {status}");
             let active = active_task(state, id.as_ref());
+            let finished = transfer_finished(s);
             let mut task = TransferTask {
                 id,
                 peers: peers.clone(),
                 label: row,
+                heading,
+                status,
+                failed: finished && state != 12,
                 progress: None,
                 active,
-                finished: transfer_finished(s),
+                finished,
                 cancelling: false,
             };
             if active {
@@ -2226,6 +2231,22 @@ mod tests {
         assert!(t.event("smartshare.midrop.event.hideAllTips", &json!({})));
         assert!(t.incoming.is_empty());
     }
+    #[test]
+    fn task_presentation_separates_peer_status_and_failure() {
+        let status = json!({"statuses":[
+            {"deviceId":7,"taskId":42,"type":0,"state":5,"task":{"deviceName":"K90"}},
+            {"deviceId":7,"taskId":43,"type":1,"state":6,"task":{"deviceName":"Pad"}}
+        ]});
+        let rows = task_rows(&status, &Value::Null);
+        assert_eq!(rows[0].heading, "发送至 K90");
+        assert_eq!(rows[0].status, "发送中");
+        assert!(rows[0].active && !rows[0].failed && !rows[0].finished);
+        assert_eq!(rows[0].label, "发送至 K90 · 发送中");
+        assert_eq!(rows[1].heading, "来自 Pad");
+        assert_eq!(rows[1].status, "失败");
+        assert!(rows[1].finished && rows[1].failed && !rows[1].active);
+    }
+
     #[test]
     fn progress_key_includes_device() {
         let data =

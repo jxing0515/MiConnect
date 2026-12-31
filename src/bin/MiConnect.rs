@@ -918,6 +918,7 @@ fn main() {
                                         p.disconnect();
                                     }
                                     p.view = view.clone();
+                                    p.finish_send();
                                     if restored {
                                         match p.selection.page {
                                             panel::Page::Share => {

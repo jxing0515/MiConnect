@@ -58,6 +58,7 @@ pub struct Selection {
     confirm: Option<(String, std::rc::Rc<session::Control>)>,
     files: Vec<PathBuf>,
     target: Option<Target>,
+    sending: Option<share::SendAttempt>,
     answer: Option<(session::Incoming, bool)>,
     clip_delete: Option<session::Clip>,
     clip_paste: Option<session::Clip>,
@@ -355,6 +356,7 @@ impl Panel {
         self.selection.confirm = None;
         self.selection.answer = None;
         self.selection.target = None;
+        self.selection.sending = None;
         self.selection.share_confirm = None;
         self.selection.more_confirm = None;
         self.selection.name_editor = None;
@@ -415,7 +417,10 @@ impl Panel {
         cx.notify();
     }
     fn pick_paths(&mut self, w: &mut Window, cx: &mut Context<Self>, folders: bool) {
-        if self.selection.picking {
+        if self.selection.picking
+            || self.view.tools.preparing_send
+            || self.selection.sending.is_some()
+        {
             return;
         }
         self.selection.picking = true;
@@ -906,163 +911,13 @@ impl Panel {
                 );
             } else {
                 footer = Some(self.send_bar(cx));
-                if !t.preparing_send && !t.share_note.is_empty() {
-                    list = list.child(note(t.share_note.clone()).flex_none())
-                }
-                let mut has_incoming = false;
-                for (i, item) in t.incoming.iter().enumerate() {
-                    if !t.can_answer(item) {
-                        continue;
-                    }
-                    has_incoming = true;
-                    let mut options = fluent::card(self.dark)
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .p_3()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(item.sender.clone()),
-                                )
-                                .child(note(format!("{} 个文件", item.count))),
-                        );
-                    for (accept, id, label) in [(true, "accept", "接收"), (false, "reject", "拒绝")]
-                    {
-                        let incoming = item.clone();
-                        options = options.child(
-                            (if accept {
-                                primary_button(label)
-                            } else {
-                                button(label)
-                            })
-                            .id((id, i))
-                            .on_click(cx.listener(
-                                move |p, _, _, cx| {
-                                    if !p.view.tools.can_answer(&incoming) {
-                                        return;
-                                    }
-                                    p.selection.answer = Some((incoming.clone(), accept));
-                                    cx.notify();
-                                },
-                            )),
-                        );
-                    }
-                    list = list.child(options);
-                }
-                list = list
-                    .when(has_incoming, |l| {
-                        l.child(
-                            div()
-                                .pt_2()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("选择接收设备"),
-                        )
-                    })
-                    .child(self.recipient_list(cx))
-                    .child(self.payload_card(cx));
-                if let Some(received) = t
-                    .received
-                    .clone()
-                    .filter(|row| row.at.elapsed() < std::time::Duration::from_secs(600))
+                if !self.view.tools.preparing_send
+                    && self.selection.sending.is_none()
+                    && !self.view.tools.share_note.is_empty()
                 {
-                    list = list.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .flex_none()
-                            .child(note(format!("最近收到：{}", received.name)).flex_1().truncate())
-                            .child(button("查看文件").id("open-received").on_click(cx.listener(
-                                move |p, _, _, cx| {
-                                    p.selection.confirm_share(
-                                        format!(
-                                            "打开收到的文件“{}”？小米互传将调用系统关联的应用，请确认来源可信。",
-                                            received.name
-                                        ),
-                                        Request::OpenReceived(received.clone()),
-                                    );
-                                    cx.notify();
-                                },
-                            ))),
-                    );
+                    list = list.child(note(self.view.tools.share_note.clone()).flex_none());
                 }
-                if !t.tasks.is_empty() {
-                    list = list.child(note(format!("传输任务  {}", t.tasks.len())).flex_none());
-                }
-                for (i, task) in t.tasks.iter().enumerate() {
-                    let mut row = div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .flex_none()
-                        .p_2()
-                        .rounded_md()
-                        .bg(layer(self.dark));
-                    let mut heading = div()
-                        .flex()
-                        .gap_2()
-                        .items_center()
-                        .child(div().flex_1().child(task.label.clone()));
-                    if task.can_cancel() {
-                        let task = task.clone();
-                        heading =
-                            heading.child(button("取消").id(("cancel-transfer", i)).on_click(
-                                cx.listener(move |p, _, _, cx| {
-                                    p.selection.confirm_share(
-                                        format!("取消此传输？{}", task.label),
-                                        Request::Cancel(task.clone()),
-                                    );
-                                    cx.notify();
-                                }),
-                            ));
-                    } else if task.removable() {
-                        let selected = task.clone();
-                        heading =
-                            heading.child(button("移除记录").id(("hide-transfer", i)).on_click(
-                                cx.listener(move |p, _, _, _| {
-                                    let _ = p.cmd.try_send(Action::Tool(Request::HideTask(
-                                        selected.clone(),
-                                    )));
-                                }),
-                            ));
-                    } else if task.cancelling {
-                        heading = heading.child(note("取消中…"));
-                    } else if task.active {
-                        row = row.child(note("无法唯一识别此任务，暂不能取消"));
-                    }
-                    row = row.child(heading);
-                    if let (Some((current, total)), Some(percent)) = (task.progress, task.percent())
-                    {
-                        let mib = 1024.0 * 1024.0;
-                        row = row
-                            .child(note(format!(
-                                "{percent}% · {:.2} / {:.2} MiB",
-                                current as f64 / mib,
-                                total as f64 / mib
-                            )))
-                            .child(
-                                div()
-                                    .h(px(4.))
-                                    .w_full()
-                                    .rounded_full()
-                                    .bg(rgb(0xe4ebf4))
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .rounded_full()
-                                            .w(gpui::relative(percent as f32 / 100.))
-                                            .bg(rgb(0x326bcb)),
-                                    ),
-                            );
-                    }
-                    list = list.child(row);
-                }
+                list = list.child(self.share_home(cx));
             }
         } else if let Some(item) = self
             .selection
