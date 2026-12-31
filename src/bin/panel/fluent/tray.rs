@@ -499,7 +499,6 @@ impl Panel {
                 .px_3()
                 .gap_3()
                 .h(px(56.))
-                .flex_grow_1()
                 .items_center()
                 .when(self.view.listening, |s| s.cursor_pointer())
                 .child(icon(code).rounded_full().bg(rgba(0x80808016)))
@@ -708,7 +707,7 @@ impl Panel {
                     );
                 }
                 if n > 0 {
-                    body = body.min_h(gpui::relative(1.)).child(actions.flex_grow_1());
+                    body = body.child(actions);
                 } else if v.listening {
                     body = body.child("当前没有可用的协同操作");
                 }
@@ -1016,8 +1015,17 @@ impl Panel {
                 Route::List(_) => "directory",
                 Route::Detail(..) => "detail",
             };
+            let fit_detail = matches!(self.selection.route, Route::Detail(..))
+                && self.selection.confirm.is_none();
             root = root.child(
                 div()
+                    .on_children_prepainted(move |children, w, cx| {
+                        let height = children
+                            .first()
+                            .filter(|_| fit_detail)
+                            .map(|b| f32::from(b.size.height));
+                        fit_panel(w, cx, height);
+                    })
                     .id(key)
                     .flex_1()
                     .min_h(px(0.))
@@ -1025,7 +1033,9 @@ impl Panel {
                     .child(self.center(t, cx)),
             );
         } else {
-            root = root.child(self.tools(cx));
+            root = root
+                .on_children_prepainted(|_, w, cx| fit_panel(w, cx, None))
+                .child(self.tools(cx));
         }
         root
     }

@@ -213,6 +213,73 @@ fn memory() -> String {
         mem.WorkingSetSize as f64 / 1048576.
     )
 }
+const PANEL_HEIGHT: f32 = 548.;
+
+fn panel_height(detail: Option<f32>, work_height: f32) -> f32 {
+    // Detail chrome: two 20 px insets, a 48 px header and a 12 px gap.
+    detail
+        .map_or(PANEL_HEIGHT, |body| body + 100.)
+        .min(work_height - 24.)
+        .max(1.)
+}
+
+#[test]
+fn panel_fits_detail_and_restores_home() {
+    assert_eq!(
+        panel_height(Some(56. + 12. + 3. * 56. + 2. * 8.), 900.),
+        352.
+    );
+    assert_eq!(
+        panel_height(Some(49. + 12. + 4. * 56. + 3. * 8.), 900.),
+        409.
+    );
+    assert_eq!(panel_height(Some(600.), 480.), 456.);
+    assert_eq!(panel_height(None, 900.), PANEL_HEIGHT);
+}
+
+fn fit_panel(w: &Window, cx: &mut App, detail: Option<f32>) {
+    use windows_sys::Win32::{
+        Foundation::RECT,
+        UI::WindowsAndMessaging::{
+            GetClientRect, GetWindowRect, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+        },
+    };
+    let Some(display) = w.display(cx) else { return };
+    let height = panel_height(detail, display.visible_bounds().size.height.into());
+    let scale = w.scale_factor();
+    let target = (height * scale).ceil() as i32;
+    if (f32::from(w.viewport_size().height) * scale).round() as i32 == target {
+        return;
+    }
+    // SetWindowPos synchronously dispatches WM_SIZE. Run outside GPUI layout and window updates.
+    let handle = w.window_handle();
+    cx.spawn(async move |cx| {
+        let Ok(Some(h)) = handle.update(cx, |_, w, _| hwnd(w)) else {
+            return;
+        };
+        let mut rect = RECT::default();
+        let mut client = RECT::default();
+        unsafe {
+            if GetWindowRect(h, &mut rect) == 0 || GetClientRect(h, &mut client) == 0 {
+                return;
+            }
+            let top = rect.top + client.bottom - target;
+            if top != rect.top {
+                SetWindowPos(
+                    h,
+                    std::ptr::null_mut(),
+                    rect.left,
+                    top,
+                    rect.right - rect.left,
+                    rect.bottom - top,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+            }
+        }
+    })
+    .detach();
+}
+
 fn hwnd(w: &Window) -> Option<windows_sys::Win32::Foundation::HWND> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let handle = HasWindowHandle::window_handle(w).ok()?;
@@ -1034,7 +1101,7 @@ fn main() {
                                 }
                                 Instant::now()
                             };
-                            let size = size(px(386.), px(548.));
+                            let size = size(px(386.), px(PANEL_HEIGHT));
                             let bounds = cx.update(|cx| {
                                 if let Some(display) = cx.primary_display() {
                                     let b = display.visible_bounds();
