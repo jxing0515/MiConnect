@@ -661,6 +661,8 @@ impl Panel {
                         .flex()
                         .items_center()
                         .gap_3()
+                        .border_b_1()
+                        .border_color(rgba(0x88888833))
                         .py_2()
                         .child(screen(d.kind).flex_none())
                         .child(
@@ -707,7 +709,7 @@ impl Panel {
                     );
                 }
                 if n > 0 {
-                    body = body.child(actions);
+                    body = body.child(note("设备协同").pl_2()).child(actions);
                 } else if v.listening {
                     body = body.child("当前没有可用的协同操作");
                 }
