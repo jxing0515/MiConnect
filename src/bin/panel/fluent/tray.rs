@@ -125,18 +125,29 @@ fn connection_status(v: &View) -> (String, u32) {
     }
 }
 
-fn status(v: &View, d: &Device) -> String {
-    let mut text = only(v.controls.links.iter().filter(|l| l.matches(&d.id)))
-        .map(|l| l.note.as_str())
-        .filter(|s| !matches!(*s, "" | "等待平板事件" | "未连接"))
-        .unwrap_or(if d.connected { "在线" } else { "待确认" })
-        .to_string();
+fn link_color(state: session::LinkState) -> u32 {
+    match state {
+        session::LinkState::Online => 0x16ac78,
+        session::LinkState::Busy => 0x3484ff,
+        session::LinkState::Warning => 0xe38039,
+        session::LinkState::Idle => 0x969ba5,
+    }
+}
+
+fn device_status(v: &View, d: &Device) -> (String, u32) {
+    let link = only(v.controls.links.iter().filter(|l| l.matches(&d.id)))
+        .filter(|l| !matches!(l.note.as_str(), "" | "等待平板事件" | "等待状态" | "未连接"));
+    let (mut text, tint) = match link {
+        Some(link) => (link.note.clone(), link_color(link.state())),
+        None if d.connected => ("在线".into(), link_color(session::LinkState::Online)),
+        None => ("待确认".into(), link_color(session::LinkState::Idle)),
+    };
     if let Some(b @ 0..=100) = d.battery
         && d.connected
     {
         text = format!("{b}%  ·  {text}");
     }
-    text
+    (text, tint)
 }
 pub(super) fn device_hint(d: &Device) -> String {
     let state = if d.connected { "在线" } else { "待确认" };
@@ -655,6 +666,7 @@ impl Panel {
                         );
                     }
                 };
+                let (status_text, status_tint) = device_status(v, d);
                 body = body.child(
                     div()
                         .flex_none()
@@ -683,16 +695,14 @@ impl Panel {
                                 .px_2()
                                 .py_1()
                                 .bg(rgba(0x80808018))
-                                .child(
-                                    dot(if d.connected { 0x16ac78 } else { 0x969ba5 }).flex_none(),
-                                )
+                                .child(dot(status_tint).flex_none())
                                 .child(
                                     div()
                                         .min_w(px(0.))
                                         .truncate()
                                         .text_size(px(12.))
                                         .text_color(t.muted())
-                                        .child(status(v, d)),
+                                        .child(status_text),
                                 ),
                         ),
                 );
@@ -741,6 +751,7 @@ impl Panel {
                         continue;
                     }
                     let id = d.id.clone();
+                    let (status_text, status_tint) = device_status(v, d);
                     let info = div()
                         .id(("list-row", i))
                         .flex()
@@ -779,10 +790,7 @@ impl Panel {
                                         .flex()
                                         .gap_2()
                                         .items_center()
-                                        .child(
-                                            dot(if d.connected { 0x24b785 } else { 0x969ba5 })
-                                                .flex_none(),
-                                        )
+                                        .child(dot(status_tint).flex_none())
                                         .child(
                                             div()
                                                 .flex_1()
@@ -790,7 +798,7 @@ impl Panel {
                                                 .truncate()
                                                 .text_size(px(12.))
                                                 .text_color(t.muted())
-                                                .child(status(v, d)),
+                                                .child(status_text),
                                         ),
                                 ),
                         )
@@ -1070,13 +1078,25 @@ mod tests {
             ..d.clone()
         });
         assert!(detail_device(&v, "id").is_err());
-        assert_eq!(status(&v, &d), "待确认");
+        assert_eq!(device_status(&v, &d).0, "待确认");
         assert_eq!(device_hint(&d), "待确认");
         d.connected = true;
         assert_eq!(device_hint(&d), "88%");
         d.battery = Some(255);
         assert_eq!(device_hint(&d), "在线");
-        assert_eq!(status(&v, &d), "在线");
+        assert_eq!(device_status(&v, &d).0, "在线");
+        assert_eq!(
+            device_status(&v, &d).1,
+            link_color(session::LinkState::Online)
+        );
+    }
+    #[test]
+    fn warning_state_never_uses_the_online_color() {
+        assert_eq!(link_color(session::LinkState::Warning), 0xe38039);
+        assert_ne!(
+            link_color(session::LinkState::Warning),
+            link_color(session::LinkState::Online)
+        );
     }
     #[test]
     fn quick_lists_keep_start_and_stop_together() {

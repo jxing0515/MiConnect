@@ -49,6 +49,14 @@ impl Operation {
         (method, p)
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkState {
+    Idle,
+    Busy,
+    Online,
+    Warning,
+}
+
 #[derive(Clone, Default)]
 pub struct Link {
     id: String,
@@ -104,6 +112,21 @@ impl Link {
     }
     pub fn matches(&self, id: &str) -> bool {
         self.aliases.iter().any(|a| a.eq_ignore_ascii_case(id))
+    }
+    pub fn state(&self) -> LinkState {
+        if self.uncertain
+            || self.note.starts_with("连接失败")
+            || matches!(self.note.as_str(), "状态查询失败" | "平板请求已过期")
+        {
+            LinkState::Warning
+        } else if self.pending.is_some() || self.requested().is_some() || self.note == "正在连接…"
+        {
+            LinkState::Busy
+        } else if self.active.is_some() {
+            LinkState::Online
+        } else {
+            LinkState::Idle
+        }
     }
     fn set(&mut self, active: Option<Operation>) {
         self.requested = None;
@@ -339,7 +362,7 @@ impl Controls {
                 link.pending = None;
                 link.uncertain = true;
                 link.revision += 1;
-                link.note = format!("连接异常 · {code}");
+                link.note = "协同连接异常".into();
             }
             _ => return false,
         }
@@ -1007,7 +1030,24 @@ mod tests {
             "smartshare.padshare.event.share.exceptionToast",
             &json!({"deviceId":"p","exception":4})
         ));
-        assert!(c.links[0].note.contains('4'));
+        assert_eq!(c.links[0].note, "协同连接异常");
+        assert_eq!(c.links[0].state(), LinkState::Warning);
+    }
+    #[test]
+    fn link_state_distinguishes_pending_active_warning_and_idle() {
+        let mut link =
+            parse(&json!({"id":"p","deviceType":2,"features":["padShare","padMirror"]})).unwrap();
+        assert_eq!(link.state(), LinkState::Idle);
+        link.pending = Some((Mirror, Instant::now()));
+        assert_eq!(link.state(), LinkState::Busy);
+        link.set(Some(Mirror));
+        assert_eq!(link.state(), LinkState::Online);
+        link.uncertain = true;
+        assert_eq!(link.state(), LinkState::Warning);
+        link.uncertain = false;
+        link.set(None);
+        link.note = "连接失败，请检查手机授权".into();
+        assert_eq!(link.state(), LinkState::Warning);
     }
     #[tokio::test]
     async fn incoming_tablet_requires_current_confirmation() {

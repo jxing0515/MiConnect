@@ -97,7 +97,7 @@ mod more;
 mod services;
 pub mod shell;
 pub use controls::{
-    Control, Controls, Link, Operation, UtilityDevice, UtilityOperation, mode_name,
+    Control, Controls, Link, LinkState, Operation, UtilityDevice, UtilityOperation, mode_name,
 };
 pub use more::shortcuts;
 pub use more::{
