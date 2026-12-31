@@ -569,9 +569,6 @@ fn main() {
         }
     }
     ready_for_files.store(true, Ordering::Release);
-    if manual {
-        let _ = tx.try_send(Msg::Show);
-    }
     let (cmd, commands) = async_channel::unbounded();
     let (ready, done) = mpsc::channel();
     let maintenance = std::rc::Rc::new(std::cell::Cell::new(None));
