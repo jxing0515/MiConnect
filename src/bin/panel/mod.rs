@@ -1189,9 +1189,6 @@ impl Panel {
                     }),
                 ));
             }
-            if self.paste_target.is_none() && !t.clips.is_empty() {
-                list = list.child(note("未识别目标窗口，可先复制再手动粘贴。"));
-            }
             for (i, item) in t.clips.iter().enumerate() {
                 let entry = item.clone();
                 let remove = item.clone();
@@ -1199,12 +1196,19 @@ impl Panel {
                 list = list.child(
                     fluent::card(self.dark)
                         .flex()
-                        .flex_col()
-                        .p_3()
-                        .gap_2()
+                        .items_center()
+                        .p_2()
+                        .gap_1()
                         .child(
                             div()
                                 .flex()
+                                .id(("clip", i))
+                                .flex_1()
+                                .min_w(px(0.))
+                                .cursor_pointer()
+                                .rounded(px(6.))
+                                .p_1()
+                                .hover(|s| s.bg(gpui::rgba(0x7799bb44)))
                                 .items_center()
                                 .gap_2()
                                 .when(item.image.is_some(), |row| {
@@ -1218,66 +1222,53 @@ impl Panel {
                                 })
                                 .child(
                                     div()
-                                        .id(("clip", i))
-                                        .flex()
-                                        .flex_col()
                                         .flex_1()
                                         .min_w(px(0.))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(gpui::rgba(0x7799bb44)))
-                                        .gap_1()
-                                        .child(div().truncate().child(item.preview.clone()))
-                                        .child(note("点击内容复制到本机"))
-                                        .on_click(cx.listener(move |p, _, _, cx| {
-                                            if p.view.tools.can_use_clip(&entry) {
-                                                p.view.tools.clip_note = if p
-                                                    .cmd
-                                                    .try_send(Action::Tool(Request::Copy(
-                                                        entry.clone(),
-                                                    )))
-                                                    .is_ok()
-                                                {
-                                                    "已请求复制…"
-                                                } else {
-                                                    "复制请求未提交，请重试。"
-                                                }
-                                                .into();
-                                                cx.notify();
-                                            }
-                                        })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .border_t_1()
-                                .border_color(gpui::rgba(0x88888826))
-                                .pt_2()
-                                .child(note(item.source.clone()).flex_1().min_w(px(0.)).truncate())
-                                .when(self.paste_target.is_some(), |row| {
-                                    row.child(button("粘贴").id(("clip-paste", i)).on_click(
-                                        cx.listener(move |p, _, _, cx| {
-                                            if !p.view.tools.can_use_clip(&paste) {
-                                                return;
-                                            }
-                                            p.selection.clip_delete = None;
-                                            p.selection.clip_paste = Some(paste.clone());
-                                            cx.notify();
-                                        }),
-                                    ))
-                                })
-                                .child(button("删除").id(("clip-delete", i)).on_click(
-                                    cx.listener(move |p, _, _, cx| {
-                                        if !p.view.tools.can_use_clip(&remove) {
-                                            return;
+                                        .line_clamp(3)
+                                        .text_ellipsis()
+                                        .child(item.preview.clone()),
+                                )
+                                .on_click(cx.listener(move |p, _, _, cx| {
+                                    if p.view.tools.can_use_clip(&entry) {
+                                        p.view.tools.clip_note = if p
+                                            .cmd
+                                            .try_send(Action::Tool(Request::Copy(entry.clone())))
+                                            .is_ok()
+                                        {
+                                            "已请求复制…"
+                                        } else {
+                                            "复制请求未提交，请重试。"
                                         }
-                                        p.selection.clip_paste = None;
-                                        p.selection.clip_delete = Some(remove.clone());
+                                        .into();
                                         cx.notify();
-                                    }),
-                                )),
+                                    }
+                                })),
+                        )
+                        .when(self.paste_target.is_some(), |row| {
+                            row.child(button("粘贴").px_2().py_1().id(("clip-paste", i)).on_click(
+                                cx.listener(move |p, _, _, cx| {
+                                    if !p.view.tools.can_use_clip(&paste) {
+                                        return;
+                                    }
+                                    p.selection.clip_delete = None;
+                                    p.selection.clip_paste = Some(paste.clone());
+                                    cx.notify();
+                                }),
+                            ))
+                        })
+                        .child(
+                            button("删除")
+                                .px_2()
+                                .py_1()
+                                .id(("clip-delete", i))
+                                .on_click(cx.listener(move |p, _, _, cx| {
+                                    if !p.view.tools.can_use_clip(&remove) {
+                                        return;
+                                    }
+                                    p.selection.clip_paste = None;
+                                    p.selection.clip_delete = Some(remove.clone());
+                                    cx.notify();
+                                })),
                         ),
                 );
             }
@@ -1288,7 +1279,10 @@ impl Panel {
             .flex_1()
             .min_h(px(0.))
             .gap_2()
-            .child(header)
+            .when(
+                share || receiver || t.clips.is_empty() || t.clip_loading(),
+                |body| body.child(header),
+            )
             .child(list)
             .children(footer)
     }

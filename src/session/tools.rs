@@ -947,7 +947,7 @@ impl Tools {
             self.clip_note = match self.clip_load {
                 ClipLoad::Empty => "在其他设备上复制内容后，记录会显示在这里。",
                 ClipLoad::Failed => "未能识别返回的记录，请刷新重试。",
-                _ => "点击一条记录复制到本机",
+                _ => "",
             }
             .into();
             return true;
@@ -2654,6 +2654,7 @@ mod tests {
         simulate(&tx, event, data.clone());
         let item = tx.borrow().tools.clips[0].clone();
         assert_eq!(item.preview, "sample");
+        assert!(tx.borrow().tools.clip_note.is_empty());
         handle(Some(9), &tx, Request::Copy(item.clone())).await;
         simulate(&tx, CLIP, json!({"event_type":"data_sync_notify"}));
         handle(Some(9), &tx, Request::Copy(item)).await;
