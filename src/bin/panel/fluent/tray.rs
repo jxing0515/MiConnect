@@ -1017,17 +1017,8 @@ impl Panel {
                 Route::List(_) => "directory",
                 Route::Detail(..) => "detail",
             };
-            let fit_detail = matches!(self.selection.route, Route::Detail(..))
-                && self.selection.confirm.is_none();
             root = root.child(
                 div()
-                    .on_children_prepainted(move |children, w, cx| {
-                        let height = children
-                            .first()
-                            .filter(|_| fit_detail)
-                            .map(|b| f32::from(b.size.height));
-                        fit_panel(w, cx, height);
-                    })
                     .id(key)
                     .flex_1()
                     .min_h(px(0.))
@@ -1035,9 +1026,7 @@ impl Panel {
                     .child(self.center(t, cx)),
             );
         } else {
-            root = root
-                .on_children_prepainted(|_, w, cx| fit_panel(w, cx, None))
-                .child(self.tools(cx));
+            root = root.child(self.tools(cx));
         }
         root
     }
