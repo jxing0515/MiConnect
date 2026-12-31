@@ -213,16 +213,42 @@ fn memory() -> String {
         mem.WorkingSetSize as f64 / 1048576.
     )
 }
-fn visible(w: &Window) -> bool {
+fn hwnd(w: &Window) -> Option<windows_sys::Win32::Foundation::HWND> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let Ok(handle) = HasWindowHandle::window_handle(w) else {
-        return false;
-    };
+    let handle = HasWindowHandle::window_handle(w).ok()?;
     let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-        return false;
+        return None;
     };
-    unsafe {
-        windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(handle.hwnd.get() as _) != 0
+    Some(handle.hwnd.get() as _)
+}
+
+fn visible(w: &Window) -> bool {
+    hwnd(w).is_some_and(|h| unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(h) != 0
+    })
+}
+
+fn extend_mica(w: &Window) {
+    use windows_sys::Win32::{Graphics::Dwm::*, UI::Controls::MARGINS};
+    let Some(h) = hwnd(w) else { return };
+    // GPUI sets the backdrop type. Extend the DWM frame through the client area too.
+    let margins = MARGINS {
+        cxLeftWidth: -1,
+        cxRightWidth: -1,
+        cyTopHeight: -1,
+        cyBottomHeight: -1,
+    };
+    let kind = DWMSBT_MAINWINDOW;
+    let result = unsafe {
+        DwmSetWindowAttribute(
+            h,
+            DWMWA_SYSTEMBACKDROP_TYPE as u32,
+            (&kind as *const DWM_SYSTEMBACKDROP_TYPE).cast(),
+            std::mem::size_of_val(&kind) as u32,
+        )
+    };
+    if result < 0 || unsafe { DwmExtendFrameIntoClientArea(h, &margins) } < 0 {
+        w.set_background_appearance(gpui::WindowBackgroundAppearance::Blurred);
     }
 }
 fn benchmark(
@@ -662,6 +688,7 @@ fn main() {
                             let shared = clipboard_shortcut.clone();
                             settings = cx
                                 .open_window(options, move |w, cx| {
+                                    extend_mica(w);
                                     w.set_window_title("MiConnect · 设置");
                                     cx.new(|cx| {
                                         let mut panel = Panel {
@@ -1010,6 +1037,7 @@ fn main() {
                                 .is_some_and(|at| at.elapsed() < Duration::from_secs(1));
                             let created = cx
                                 .open_window(options, move |w, cx| {
+                                    extend_mica(w);
                                     let t = events.clone();
                                     if measuring {
                                         w.on_next_frame(move |_, _| {

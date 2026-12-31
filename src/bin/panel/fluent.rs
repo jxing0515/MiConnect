@@ -127,11 +127,6 @@ fn base(dark: bool) -> gpui::Div {
         .font_family("Microsoft YaHei UI")
         .text_size(px(14.))
         .text_color(rgb(if dark { 0xf5f5f5 } else { 0x1b1b1b }))
-        .bg(linear_gradient(
-            148.,
-            linear_color_stop(rgba(if dark { 0x25436455 } else { 0xcde8ff73 }), 0.),
-            linear_color_stop(rgba(if dark { 0x1d192849 } else { 0xf6eff957 }), 1.),
-        ))
 }
 
 impl Selection {

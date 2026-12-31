@@ -68,7 +68,7 @@ impl Theme {
     }
     fn circle(self, code: &'static str) -> gpui::Div {
         self.tile()
-            .size(px(46.))
+            .size(px(54.))
             .rounded_full()
             .flex()
             .items_center()
@@ -89,7 +89,7 @@ fn screen(kind: &str, large: bool) -> gpui::Div {
             });
         }
     };
-    let k = if large { 1.55 } else { 1. };
+    let k = if large { 2.4 } else { 1. };
     div()
         .w(px(w * k))
         .h(px(h * k))
@@ -267,30 +267,13 @@ impl Panel {
                     .child(glyph(code, 23.))
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_size(px(16.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(label),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .when(cast, |s| s.text_color(t.muted()))
-                                    .child(if cast {
-                                        "平板与电视".to_owned()
-                                    } else if !v.tools.incoming.is_empty() {
-                                        format!("{} 个待接收", v.tools.incoming.len())
-                                    } else if !self.selection.files.is_empty() {
-                                        format!("{} 项待发送", self.selection.files.len())
-                                    } else {
-                                        "拖入文件发送".to_owned()
-                                    }),
-                            ),
+                            .text_size(px(17.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(label),
                     )
+                    .when(!cast && !v.tools.incoming.is_empty(), |b| {
+                        b.child(format!("({})", v.tools.incoming.len()))
+                    })
                     .on_click(cx.listener(move |p, _, _, cx| {
                         if cast {
                             p.route(Route::List(Cast), cx)
@@ -302,8 +285,7 @@ impl Panel {
         }
         let devices = v.devices.iter().filter(|d| !d.id.is_empty());
         let total = devices.clone().count();
-        let online = devices.clone().filter(|d| d.connected).count();
-        let mut strip = div().flex().items_center().h(px(100.));
+        let mut strip = t.tile().flex().items_center().h(px(114.)).px_2();
         for (i, d) in devices.take(3).enumerate() {
             let id = d.id.clone();
             strip =
@@ -372,41 +354,30 @@ impl Panel {
                     )))
                 });
         }
-        let directory = t
-            .tile()
-            .flex()
-            .flex_col()
-            .p_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .px_2()
-                    .h(px(28.))
-                    .gap_2()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("我的设备"))
-                    .when(total > 0 && !v.failed && v.cached != Some(true), |row| {
-                        row.child(note(format!("{online} 台在线")))
-                    })
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .id("all")
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .py_1()
-                            .cursor_pointer()
-                            .text_size(px(12.))
-                            .text_color(rgb(if t.0 { 0x99d3ff } else { 0x0058ac }))
-                            .hover(|s| s.underline())
-                            .child(format!("全部设备 ({total})"))
-                            .child(glyph("\u{e76c}", 10.))
-                            .on_click(cx.listener(|p, _, _, cx| p.route(Route::List(All), cx))),
-                    ),
-            )
-            .child(strip);
-        let mut grid = div().flex().flex_col().gap_3().flex_none();
+        strip = strip.child(
+            div()
+                .id("all")
+                .w(px(64.))
+                .h(px(102.))
+                .justify_center()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_1()
+                .cursor_pointer()
+                .rounded(px(10.))
+                .hover(move |d| d.bg(t.hover()))
+                .child(icon("\u{e712}").h(px(44.)))
+                .child(div().text_size(px(12.)).child("全部设备"))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(t.muted())
+                        .child(format!("{} 台", total)),
+                )
+                .on_click(cx.listener(|p, _, _, cx| p.route(Route::List(All), cx))),
+        );
+        let mut grid = div().flex().flex_col().gap_4().flex_none();
         let items = [
             ("\u{e8ea}", "妙享桌面", Some(Desktop)),
             ("\u{e701}", "网络协同", Some(Network)),
@@ -443,14 +414,14 @@ impl Panel {
                         .flex()
                         .flex_col()
                         .items_center()
-                        .gap_1()
-                        .rounded(px(12.))
-                        .py_1()
+                        .gap_2()
                         .cursor_pointer()
-                        .hover(move |s| s.bg(t.hover()))
                         .child(
                             t.circle(code)
-                                .when(active, |d| d.bg(rgb(0x0964ce)).text_color(rgb(0xffffff)))
+                                .when(active, |d| d.bg(rgb(0x1475f7)).text_color(rgb(0xffffff)))
+                                .hover(move |d| {
+                                    d.bg(if active { rgb(0x1266d5) } else { t.hover() })
+                                })
                                 .when(
                                     label == "设备协同" && v.controls.pad_requests() > 0,
                                     |d| {
@@ -480,10 +451,10 @@ impl Panel {
         div()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_4()
             .child(buttons)
-            .child(directory)
-            .child(grid)
+            .child(strip)
+            .child(grid.pt_2())
     }
 
     fn device_actions(
@@ -684,49 +655,42 @@ impl Panel {
                     }
                 };
                 body = body.child(
-                    t.tile()
+                    div()
+                        .flex_none()
                         .flex()
+                        .flex_col()
                         .items_center()
-                        .p_4()
-                        .gap_3()
+                        .gap_2()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(rgba(0x88888833))
                         .child(
                             div()
-                                .w(px(80.))
-                                .flex_none()
+                                .h(px(104.))
                                 .flex()
-                                .justify_center()
+                                .items_center()
                                 .child(screen(d.kind, true)),
                         )
+                        .child(title(d.name.clone()).w_full().text_center().truncate())
                         .child(
                             div()
-                                .flex_1()
-                                .min_w(px(0.))
                                 .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(note(if d.pinned {
-                                    format!("{} · 已置顶", d.kind)
-                                } else {
-                                    d.kind.to_owned()
-                                }))
-                                .child(title(d.name.clone()).truncate())
+                                .gap_2()
+                                .items_center()
+                                .max_w_full()
+                                .rounded(px(12.))
+                                .px_3()
+                                .py_1()
+                                .bg(rgba(0x80808018))
+                                .child(
+                                    dot(if d.connected { 0x16ac78 } else { 0x969ba5 }).flex_none(),
+                                )
                                 .child(
                                     div()
-                                        .flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .child(
-                                            dot(if d.connected { 0x16ac78 } else { 0x969ba5 })
-                                                .flex_none(),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w(px(0.))
-                                                .text_size(px(12.))
-                                                .text_color(t.muted())
-                                                .child(status(v, d)),
-                                        ),
+                                        .min_w(px(0.))
+                                        .text_size(px(12.))
+                                        .text_color(t.muted())
+                                        .child(status(v, d)),
                                 ),
                         ),
                 );

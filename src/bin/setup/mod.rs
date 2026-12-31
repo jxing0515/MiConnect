@@ -94,6 +94,7 @@ pub(super) fn handle(args: &[String]) -> bool {
                 ..Default::default()
             };
             let opening = cx.open_window(options, move |w, cx| {
+                super::extend_mica(w);
                 w.set_window_title("MiConnect · 部署与维护");
                 let app = cx.new(|_| Setup {
                     launching: false,
@@ -696,7 +697,6 @@ impl Render for Setup {
             .font_family("Microsoft YaHei UI")
             .text_size(px(14.))
             .text_color(rgb(if dark { 0xf6f7fa } else { 0x20232a }))
-            .bg(rgba(if dark { 0x19233956 } else { 0xe4effc76 }))
             .id("setup-body")
             .overflow_y_scroll()
             .flex()
