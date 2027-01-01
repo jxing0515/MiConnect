@@ -76,6 +76,63 @@ struct PageCheck {
     shortcut_count: usize,
     account_known: bool,
 }
+#[derive(Clone, Copy, PartialEq)]
+#[repr(u32)]
+enum Appearance {
+    System = 0,
+    Light = 1,
+    Dark = 2,
+}
+
+impl gpui::Global for Appearance {}
+
+impl Appearance {
+    const KEY: &str = r"Software\MiConnect";
+
+    fn load() -> Self {
+        let saved = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+            .open_subkey(Self::KEY)
+            .and_then(|key| key.get_value::<u32, _>("Appearance"));
+        Self::from_value(saved.unwrap_or_default())
+    }
+
+    fn from_value(value: u32) -> Self {
+        match value {
+            1 => Self::Light,
+            2 => Self::Dark,
+            _ => Self::System,
+        }
+    }
+
+    fn save(self) -> std::io::Result<()> {
+        let (key, _) =
+            winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).create_subkey(Self::KEY)?;
+        key.set_value("Appearance", &(self as u32))
+    }
+
+    fn dark(self, system: gpui::WindowAppearance) -> bool {
+        match self {
+            Self::System => matches!(
+                system,
+                gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+            ),
+            Self::Light => false,
+            Self::Dark => true,
+        }
+    }
+}
+
+#[test]
+fn appearance_round_trips_and_overrides_system_only_when_selected() {
+    use gpui::WindowAppearance::{Dark, Light};
+    for mode in [Appearance::System, Appearance::Light, Appearance::Dark] {
+        let restored = Appearance::from_value(mode as u32);
+        assert_eq!(restored.dark(Dark), mode != Appearance::Light);
+        assert_eq!(restored.dark(Light), mode == Appearance::Dark);
+    }
+    assert!(Appearance::from_value(99) == Appearance::System);
+}
+
 struct Panel {
     dark: bool,
     settings: Option<panel::SettingsPage>,
@@ -93,7 +150,8 @@ struct Banner {
     count: usize,
 }
 impl Render for Banner {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let dark = cx.global::<Appearance>().dark(w.appearance());
         let version = self.version;
         div()
             .flex()
@@ -102,8 +160,8 @@ impl Render for Banner {
             .gap_2()
             .p_3()
             .size_full()
-            .bg(rgb(0xf6f9ff))
-            .text_color(rgb(0x17345f))
+            .bg(rgb(if dark { 0x20242c } else { 0xf6f9ff }))
+            .text_color(rgb(if dark { 0xf5f5f5 } else { 0x17345f }))
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
@@ -117,7 +175,7 @@ impl Render for Banner {
                         div()
                             .id("banner-open")
                             .cursor_pointer()
-                            .text_color(rgb(0x1652b3))
+                            .text_color(rgb(if dark { 0x8bccff } else { 0x1652b3 }))
                             .child("查看")
                             .on_click(cx.listener(|p, _, _, _| {
                                 let _ = p.tx.try_send(Msg::OpenMore);
@@ -147,11 +205,11 @@ fn dot(color: u32) -> gpui::Div {
 }
 impl Render for Panel {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.dark = matches!(
-            w.appearance(),
-            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
-        );
-        self.surface(cx)
+        let mode = *cx.global::<Appearance>();
+        self.dark = mode.dark(w.appearance());
+        self.surface(cx).when(mode != Appearance::System, |root| {
+            root.bg(rgb(if self.dark { 0x202020 } else { 0xf3f3f3 }))
+        })
     }
 }
 
@@ -576,6 +634,7 @@ fn main() {
     gpui_platform::application()
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut App| {
+            cx.set_global(Appearance::load());
             let icon = tray(tx.clone()).expect("Windows tray");
             let output = tx.clone();
             thread::spawn(move || {
@@ -714,6 +773,8 @@ fn main() {
                                     extend_mica(w);
                                     w.set_window_title("MiConnect · 设置");
                                     cx.new(|cx| {
+                                        cx.observe_window_appearance(w, |_, _, cx| cx.notify())
+                                            .detach();
                                         let mut panel = Panel {
                                             dark: false,
                                             settings: None,
@@ -1084,6 +1145,8 @@ fn main() {
                                         });
                                     }
                                     cx.new(|cx| {
+                                        cx.observe_window_appearance(w, |_, _, cx| cx.notify())
+                                            .detach();
                                         if !measuring {
                                             let poll_tx = events.clone();
                                             let poll = cx.spawn(async move |_, cx| {

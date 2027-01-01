@@ -764,6 +764,36 @@ impl Panel {
                                 .bg(layer(self.dark))
                                 .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
                         };
+                        let current = *cx.global::<Appearance>();
+                        let mut choices = div().flex().gap_1().flex_wrap();
+                        for (mode, label) in [
+                            (Appearance::System, "跟随系统"),
+                            (Appearance::Light, "浅色"),
+                            (Appearance::Dark, "深色"),
+                        ] {
+                            let option = if mode == current {
+                                primary_button(label)
+                            } else {
+                                button(label)
+                            };
+                            choices =
+                                choices.child(option.id(("appearance", mode as usize)).on_click(
+                                    cx.listener(move |p, _, _, cx| {
+                                        if mode == *cx.global::<Appearance>() {
+                                            return;
+                                        }
+                                        if mode.save().is_err() {
+                                            p.view.more.note = "无法保存外观设置".into();
+                                            cx.notify();
+                                            return;
+                                        }
+                                        p.view.more.note.clear();
+                                        cx.set_global(mode);
+                                        cx.refresh_windows();
+                                    }),
+                                ));
+                        }
+                        body = body.child(block("外观").child(choices));
                         let mut group = block("无线连接与地区");
                         group = group.child(note(state.settings.region.clone()).flex_none());
                         let radio_label = |value: Option<bool>| match value {
