@@ -84,7 +84,7 @@ function Test-RuntimeDriver($Driver) {
     if ($Driver.Kind -eq 'bus') {
         $service=Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\XiaomiBusEnumerator' -ErrorAction SilentlyContinue
         if (!$service -or $service.Start -ge 4) { return $false }
-        $present=@(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object {$_.InstanceId -ieq 'ROOT\XIAOMIBUSENUMERATOR' -and $_.Status -eq 'OK'})
+        $present=@(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object {$_.FriendlyName -eq 'Xiaomi Bus Enumerator' -and $_.Status -eq 'OK'})
         return $present.Count -eq 1
     }
     return Test-DriverPackage (Split-Path -Leaf $Driver.Inf)
@@ -101,7 +101,7 @@ function Install-RuntimeDrivers {
             $devcon=Join-Path $root 'MiSmartShare\devcon.exe'
             Assert-PlainPath $devcon
             Assert-InstallerSignature $devcon
-            $existing=@(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object {$_.InstanceId -ieq 'ROOT\XIAOMIBUSENUMERATOR'})
+            $existing=@(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object {$_.InstanceId -ieq 'ROOT\XIAOMIBUSENUMERATOR' -or $_.FriendlyName -eq 'Xiaomi Bus Enumerator'})
             $mode=if ($existing.Count) {'update'} else {'install'}
             $null=& $devcon $mode $inf 'Root\XiaomiBusEnumerator' | Out-String
         } else {
@@ -405,11 +405,34 @@ function Get-BlockingClients {
     Get-Process -Name 'XiaomiHost','MiSmartShareHost','HyperFluent.Desktop','XiaomiPCManager','MiConnect','miconnect-probe','xiaomi-connect','xiaomi-probe' -ErrorAction SilentlyContinue |
         Where-Object { $_.ProcessName -notin 'MiConnect','xiaomi-connect' -or $_.Id -notin $MaintenancePids }
 }
-function Stop-UninstallClients {
-    $path=Join-Path $root 'XiaomiHost.exe'
-    $clients=@(Get-BlockingClients)
-    if ($clients.Count -and !($clients.Count -eq 1 -and $clients[0].ProcessName -eq 'XiaomiHost' -and $clients[0].Path -ieq $path)) {
-        throw "请先退出互联客户端和宿主：$(($clients.ProcessName | Sort-Object -Unique) -join '、')"
+function Get-OwnedRuntimeClients {
+    $owned=@()
+    $foreign=@()
+    foreach ($proc in @(Get-BlockingClients)) {
+        $path=$null
+        try { $path=$proc.Path } catch {}
+        if (!$path -or !$path.StartsWith($root+'\',[StringComparison]::OrdinalIgnoreCase)) {
+            $foreign+=$proc
+            continue
+        }
+        $relative=$path.Substring($root.Length+1)
+        $record=@($inventory.Files | Where-Object Name -eq $relative)
+        $hash=$null
+        if ($record.Count -eq 1 -and (Test-Path -LiteralPath $path -PathType Leaf)) {
+            $hash=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+        }
+        if ($record.Count -ne 1 -or $hash -ne $record[0].Hash) {
+            throw "进程 $($proc.ProcessName) 与运行时清单不符，未结束进程"
+        }
+        Assert-XiaomiSignature $path
+        $owned+=$proc
+    }
+    return @{Owned=$owned;Foreign=$foreign}
+}
+function Stop-OwnedRuntime {
+    $checked=Get-OwnedRuntimeClients
+    if ($checked.Foreign.Count) {
+        throw "请先退出其他小米客户端：$(($checked.Foreign.ProcessName | Sort-Object -Unique) -join '、')"
     }
     # Check every registration before stopping any service. Never force dependents.
     Assert-ServiceState -AllowRunning
@@ -421,38 +444,27 @@ function Stop-UninstallClients {
         Stop-Service -Name $name -ErrorAction Stop
     }
     Assert-ServiceState
-    $clients=@(Get-BlockingClients)
-    if (!$clients.Count) {return}
-    $proc=$clients[0]
-    if ($clients.Count -ne 1 -or $proc.ProcessName -ne 'XiaomiHost' -or $proc.Path -ine $path) {throw '请先退出互联客户端和宿主'}
-    # Pin the process handle across the grace period and identity checks.
-    $null=$proc.Handle
-    if ($proc.WaitForExit(3000)) {return}
-    Assert-PlainPath $path
-    $record=@($inventory.Files | Where-Object Name -eq 'XiaomiHost.exe')
-    if ($record.Count -ne 1 -or (Get-FileHash -LiteralPath $path).Hash -ne $record[0].Hash) {throw '宿主与安装清单不符，未结束进程'}
-    Assert-XiaomiSignature $path
-    Assert-ServiceState
-    $current=@(Get-BlockingClients)
-    if (!$current.Count) {return}
-    if ($current.Count -ne 1 -or $current[0].Id -ne $proc.Id -or $current[0].StartTime -ne $proc.StartTime -or $current[0].Path -ine $path) {throw '宿主或客户端已变化，请重试'}
-    $proc.Kill()
-    if (!$proc.WaitForExit(5000)) {throw '自管宿主仍在运行'}
+    $checked=Get-OwnedRuntimeClients
+    if ($checked.Foreign.Count) {
+        throw "请先退出其他小米客户端：$(($checked.Foreign.ProcessName | Sort-Object -Unique) -join '、')"
+    }
+    foreach ($proc in $checked.Owned) {
+        $path=$proc.Path
+        # Pin the process handle across the grace period and identity check.
+        $null=$proc.Handle
+        if ($proc.WaitForExit(3000)) {continue}
+        $current=Get-Process -Id $proc.Id -ErrorAction SilentlyContinue
+        if (!$current -or $current.Id -ne $proc.Id -or $current.StartTime -ne $proc.StartTime -or $current.Path -ine $path) {
+            throw '进程状态已变化，请重试'
+        }
+        $proc.Kill()
+        if (!$proc.WaitForExit(5000)) {throw "自管进程仍在运行：$($proc.ProcessName)。请重启电脑后重试。"}
+    }
 }
 function Assert-Available {
-    if ($Action -eq 'Uninstall' -and $inventory) {Stop-UninstallClients}
+    if ($inventory) { Stop-OwnedRuntime }
     $clients=@(Get-BlockingClients)
-    if ($Action -ne 'Uninstall' -and $inventory -and $clients.Count -eq 1 -and $clients[0].ProcessName -eq 'XiaomiHost' -and
-        $clients[0].Path -ieq (Join-Path $root 'XiaomiHost.exe')) {
-        # The service may have stopped before its child finished exiting. Never kill it.
-        Write-Verbose '正在等待本程序的 XiaomiHost 退出'
-        try { $null=$clients[0].WaitForExit(15000) } catch { Write-Verbose $_.Exception.Message }
-        $clients=@(Get-BlockingClients)
-        if ($clients.ProcessName -contains 'XiaomiHost') {
-            throw 'XiaomiHost 仍在运行，未修改服务或文件。请退出其他小米客户端，如仍被占用，请重启电脑后直接进入“部署与维护”再试。'
-        }
-    }
-    if ($clients) {throw "请先退出互联客户端和宿主：$(($clients.ProcessName | Sort-Object -Unique) -join '、')"}
+    if ($clients) {throw "请先退出其他小米客户端：$(($clients.ProcessName | Sort-Object -Unique) -join '、')"}
     Assert-ServiceState
 }
 function Assert-ServiceState([switch]$AllowRunning) {
@@ -716,17 +728,22 @@ function Test-PayloadTransaction {
         $mockClient=[pscustomobject]@{ProcessName='XiaomiHost';Path=(Join-Path $root 'XiaomiHost.exe');Id=42;StartTime=[datetime]::Now;Handle=1}
         $mockClient | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {return [bool]$mockState.Killed}
         $mockClient | Add-Member -MemberType ScriptMethod -Name Kill -Value {$mockState.Killed=$true}
-        try {Assert-Available;throw 'busy host allowed'} catch {if ($_.Exception.Message -notlike '*仍在运行*'){throw}}
+        $mockState.Killed=$false
+        Assert-Available
+        Assert-Mock $mockState.Killed 'owned host not terminated'
         $Action='Uninstall'
         $owned=$mockClient
         $mockClient=@($owned,[pscustomobject]@{ProcessName='XiaomiPCManager'})
-        try {Assert-Available;throw 'other client allowed'} catch {if ($_.Exception.Message -notlike '*退出互联客户端*'){throw}}
+        $mockState.Killed=$false
+        try {Assert-Available;throw 'other client allowed'} catch {if ($_.Exception.Message -notlike '*退出其他小米客户端*'){throw}}
+        Assert-Mock (!$mockState.Killed) 'foreign blocker allowed owned process termination'
         $mockClient=$owned
         [IO.File]::WriteAllText($owned.Path,'modified')
         try {Assert-Available;throw 'modified host allowed'} catch {if ($_.Exception.Message -notlike '*清单*'){throw}}
         Assert-Mock (!$mockState.Killed) 'unsafe host termination'
         [IO.File]::WriteAllText($owned.Path,'v1')
         $services.XiaomiService.State='Running'
+        $mockState.Killed=$false
         Assert-Available
         Assert-Mock ($mockState.Killed -and $services.XiaomiService.State -eq 'Stopped') 'orphan not released'
         $Action='SelfTest'
