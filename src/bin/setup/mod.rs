@@ -634,7 +634,7 @@ impl Render for Setup {
         let (title, hint) = match self.state.mode {
             Mode::Fresh => (
                 "尚未安装互联运行时",
-                "下载或选择小米电脑管家安装包。驱动和 .NET 仅检测，不自动安装。",
+                "下载或选择小米电脑管家安装包。安装会同步部署小米虚拟驱动，并在 NVIDIA 独显环境应用显卡兼容修正；.NET 仅检测，不自动安装。",
             ),
             Mode::Owned if self.state.store_blocked && Task::Repair.check(&self.state).is_err() => {
                 (
@@ -681,7 +681,7 @@ impl Render for Setup {
             ),
             Mode::Owned if self.state.ready => (
                 "已安装自管运行时",
-                "修复会保留上一版目录。卸载只清理自管服务和清单中未改动的文件。",
+                "修复会保留上一版目录并同步补齐小米虚拟驱动与显卡兼容修正。卸载只清理自管服务和清单中未改动的文件，已安装的共享虚拟驱动会保留。",
             ),
             Mode::Owned => (
                 "自管运行时需要修复",

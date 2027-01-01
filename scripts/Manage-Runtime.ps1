@@ -26,6 +26,14 @@ $critical=@('XiaomiPCManager.exe','XiaomiPCManager.dll','XiaomiHost.exe','xpmcli
 $tar='C:\Windows\System32\tar.exe'
 $marker='.xiaomiconnect-runtime.json'
 $excluded=@('PcyybAssistant.exe','pcyyb_sdk_dll.dll','AndrowsInstaller.exe','androws_logo.png')
+$nvidiaDllHash='9F14229D3742D5FD5440E931F58C474BD702FDEC99EFBAAC35AD6FE93E28009F'
+$virtualDrivers=@(
+    @{Name='XiaomiBusEnumerator';Label='虚拟总线';Inf='Drivers\Bus\XiaomiBusEnumerator.inf';Kind='bus'},
+    @{Name='VirtualAudio';Label='音频';Inf='Drivers\Audio\VirtualAudio.inf';Kind='package'},
+    @{Name='VirtualHID';Label='键鼠';Inf='Drivers\HID\VirtualHID.inf';Kind='package'},
+    @{Name='VirtualDisplayDriver';Label='扩展显示';Inf='Drivers\Display\VirtualDisplayDriver.inf';Kind='package'},
+    @{Name='VirtualCamera';Label='摄像头';Inf='Drivers\Camera\virtualcamera.inf';Kind='package'}
+)
 
 function Assert-XiaomiSignature([string]$Path) {
     $sig=Get-AuthenticodeSignature -LiteralPath $Path
@@ -48,6 +56,115 @@ function Get-MemberPath([string]$Folder,[string]$Member) {
     if (!$path.StartsWith($Folder+'\',[StringComparison]::OrdinalIgnoreCase)) { throw '路径超出组件目录' }
     return $path
 }
+function Assert-InstallerSignature([string]$Path) {
+    $sig=Get-AuthenticodeSignature -LiteralPath $Path
+    $issuer=if ($sig.SignerCertificate) { $sig.SignerCertificate.GetNameInfo('SimpleName',$false) }
+    if ($sig.Status -ne 'Valid' -or $issuer -notin @($signer,'Xiaomi Communications Co., Ltd.')) {
+        throw "驱动安装工具签名不匹配 $Path $($sig.Status) $issuer"
+    }
+}
+function Assert-DriverCatalog([string]$Folder) {
+    $cats=@(Get-ChildItem -LiteralPath $Folder -Filter '*.cat' -File -ErrorAction Stop)
+    if ($cats.Count -ne 1) { throw "驱动目录缺少唯一的签名目录文件 $Folder" }
+    $sig=Get-AuthenticodeSignature -LiteralPath $cats[0].FullName
+    $issuer=if ($sig.SignerCertificate) { $sig.SignerCertificate.GetNameInfo('SimpleName',$false) }
+    if ($sig.Status -ne 'Valid' -or $issuer -ne 'Microsoft Windows Hardware Compatibility Publisher') {
+        throw "驱动目录签名无效 $($cats[0].Name) $($sig.Status) $issuer"
+    }
+}
+function Test-DriverPackage([string]$InfName) {
+    $repository=Join-Path $env:SystemRoot 'System32\DriverStore\FileRepository'
+    $prefix=$InfName.ToLowerInvariant()+'_amd64_'
+    foreach ($dir in (Get-ChildItem -LiteralPath $repository -Directory -Filter ($InfName+'_*') -ErrorAction SilentlyContinue)) {
+        if ($dir.Name.ToLowerInvariant().StartsWith($prefix) -and (Test-Path -LiteralPath (Join-Path $dir.FullName $InfName) -PathType Leaf)) { return $true }
+    }
+    return $false
+}
+function Test-RuntimeDriver($Driver) {
+    if ($Driver.Kind -eq 'bus') {
+        $service=Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\XiaomiBusEnumerator' -ErrorAction SilentlyContinue
+        if (!$service -or $service.Start -ge 4) { return $false }
+        $present=@(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object {$_.InstanceId -ieq 'ROOT\XIAOMIBUSENUMERATOR' -and $_.Status -eq 'OK'})
+        return $present.Count -eq 1
+    }
+    return Test-DriverPackage (Split-Path -Leaf $Driver.Inf)
+}
+function Install-RuntimeDrivers {
+    $installed=@()
+    foreach ($driver in $virtualDrivers) {
+        if (Test-RuntimeDriver $driver) { continue }
+        $inf=Get-MemberPath $root ('MiSmartShare\'+$driver.Inf)
+        Assert-PlainPath $inf
+        if (!(Test-Path -LiteralPath $inf -PathType Leaf)) { throw "缺少运行时随附的驱动文件 $($driver.Inf)" }
+        Assert-DriverCatalog (Split-Path -Parent $inf)
+        if ($driver.Kind -eq 'bus') {
+            $devcon=Join-Path $root 'MiSmartShare\devcon.exe'
+            Assert-PlainPath $devcon
+            Assert-InstallerSignature $devcon
+            $existing=@(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object {$_.InstanceId -ieq 'ROOT\XIAOMIBUSENUMERATOR'})
+            $mode=if ($existing.Count) {'update'} else {'install'}
+            $null=& $devcon $mode $inf 'Root\XiaomiBusEnumerator' | Out-String
+        } else {
+            $pnputil=Join-Path $env:SystemRoot 'System32\pnputil.exe'
+            if (!(Test-Path -LiteralPath $pnputil -PathType Leaf)) { throw '缺少系统 pnputil.exe，无法安装小米虚拟驱动' }
+            $null=& $pnputil /add-driver $inf /install | Out-String
+        }
+        $ready=$false
+        for ($attempt=0; $attempt -lt 10; $attempt++) {
+            if (Test-RuntimeDriver $driver) { $ready=$true; break }
+            Start-Sleep -Milliseconds 300
+        }
+        if (!$ready) { throw "虚拟驱动未就绪：$($driver.Label)。请检查管理员权限、系统驱动签名和原厂包完整性后重试。" }
+        $installed+=$driver.Label
+    }
+    if ($installed.Count) { Write-Output ("已补齐小米虚拟驱动：" + ($installed -join '、')) }
+}
+function Get-NvidiaGuardPatch([byte[]]$Bytes) {
+    $hits=@()
+    for ($i=0; $i -le $Bytes.Length-21; $i++) {
+        if ($Bytes[$i] -ne 0xBA -or $Bytes[$i+1] -ne 0x03 -or $Bytes[$i+2] -ne 0 -or $Bytes[$i+3] -ne 0 -or $Bytes[$i+4] -ne 0) { continue }
+        for ($j=$i+5; $j -le [Math]::Min($i+21,$Bytes.Length-6); $j++) {
+            if ($Bytes[$j] -eq 0xFF -and ($Bytes[$j+1] -band 0xF8) -eq 0x90 -and $Bytes[$j+2] -eq 0xA0 -and $Bytes[$j+3] -eq 0 -and $Bytes[$j+4] -eq 0 -and $Bytes[$j+5] -eq 0) {
+                $hits+=$i
+                break
+            }
+        }
+    }
+    if ($hits.Count -ne 1) { return $null }
+    $m=$hits[0]
+    for ($k=$m-1; $k -ge [Math]::Max(2,$m-16); $k--) {
+        if ($Bytes[$k] -in 0x74,0x75 -and ($k+2+[int]$Bytes[$k+1]) -eq ($m+19)) {
+            return @{Offset=$k;Old=[byte[]]@($Bytes[$k]);New=[byte[]]@(0xEB)}
+        }
+        if ($Bytes[$k-1] -eq 0x0F -and $Bytes[$k] -in 0x84,0x85) {
+            $relative=[BitConverter]::ToInt32($Bytes,$k+1)
+            if (($k-1)+6+$relative -eq ($m+19)) {
+                $next=[BitConverter]::GetBytes([int]($relative+1))
+                $old=[byte[]]$Bytes[($k-1)..($k+4)]
+                $new=[byte[]]@(0xE9,$next[0],$next[1],$next[2],$next[3],0x90)
+                return @{Offset=($k-1);Old=$old;New=$new}
+            }
+        }
+    }
+    return $null
+}
+function Repair-NvidiaCompat([string]$File) {
+    $adapters=@(Get-CimInstance Win32_VideoController -ErrorAction Stop | Where-Object {$_.ConfigManagerErrorCode -eq 0})
+    $nvidia=@($adapters | Where-Object {$_.Name -match 'NVIDIA' -or $_.AdapterCompatibility -match 'NVIDIA'})
+    $mixed=@($adapters | Where-Object {$_.Name -match 'Intel|AMD|Radeon' -or $_.AdapterCompatibility -match 'Intel|AMD|Advanced Micro Devices'})
+    if ($nvidia.Count -eq 0 -or $mixed.Count -ne 0) { return $false }
+    Assert-XiaomiSignature $File
+    if ((Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash -ne $nvidiaDllHash) {
+        throw '当前运行库版本与 NVIDIA 独显兼容补丁不匹配，未部署。请更新 MiConnect 的运行时版本支持。'
+    }
+    $bytes=[IO.File]::ReadAllBytes($File)
+    $patch=Get-NvidiaGuardPatch $bytes
+    if (!$patch) { throw '未找到当前运行库的 NVIDIA 显卡守卫，未部署。请更新 MiConnect 的运行时兼容规则。' }
+    for ($i=0; $i -lt $patch.New.Count; $i++) { $bytes[$patch.Offset+$i]=$patch.New[$i] }
+    [IO.File]::WriteAllBytes($File,$bytes)
+    return $true
+}
+
 function Get-ExpectedCommand([string]$Name) {
     $cmd='"'+(Join-Path $root $spec[$Name])+'"'
     if ($Name -eq 'XiaomiService') { $cmd+=' --service' }
@@ -440,6 +557,7 @@ function Install-Payload {
                 $svc=Get-Registration $name
                 if (!$svc -or $svc.PathName.Trim() -ine (Get-ExpectedCommand $name) -or $svc.StartMode -ne 'Manual') {throw "服务注册未确认 $name"}
             }
+            Install-RuntimeDrivers
             Ensure-MafRegistration
         } catch {
             foreach ($name in $created) { Remove-OwnedService $name }
@@ -487,6 +605,11 @@ function New-Payload([string]$source,[string]$stage,[string]$payload) {
         Write-Output "Checking runtime signatures"
         Report-Stage Signatures
         Assert-Core $payload
+        if ($Action -in 'Install','Repair','Update') {
+            if (Repair-NvidiaCompat (Get-MemberPath $payload 'MiSmartShare\MiSmartShareDLL.dll')) {
+                Write-Output '已应用 NVIDIA 独显兼容修正'
+            }
+        }
         Write-Inventory $payload
 }
 function Test-PayloadTransaction {
@@ -501,12 +624,14 @@ function Test-PayloadTransaction {
     $inventory=$null
     $services=@{}
     $failAt='micont_service'
+    $failDrivers=$false
     function Get-Registration([string]$Name) { return $services[$Name] }
     function Get-Process { if (!$mockState.Killed) { return $mockClient } }
     function Assert-XiaomiSignature([string]$Path) { if ($Path -ne (Join-Path $root 'XiaomiHost.exe')) {throw 'wrong host'} }
     function Stop-Service([string]$Name) { $services[$Name].State='Stopped' }
     $mockClient=$null
-    $mockState=@{Maf=$false}
+    $mockState=@{Maf=$false;Drivers=$false}
+    function Install-RuntimeDrivers { if ($failDrivers) { throw 'mock driver failure' }; $mockState.Drivers=$true }
     function Ensure-MafRegistration { $mockState.Maf=$true }
     function Remove-MafRegistration { $mockState.Maf=$false }
     function Get-Service([string]$Name) {
@@ -559,6 +684,20 @@ function Test-PayloadTransaction {
             $null=Publish-Package $part $cache
             Assert-Mock ([IO.File]::Exists($part) -and [IO.File]::ReadAllText($part+'.old') -eq 'broken') 'identical download replaced cache'
         }
+        $short=[byte[]]::new(96)
+        $pattern=[byte[]]@(0x48,0x8B,0xCB,0x48,0x85,0xDB,0x75,0xEB,0xBA,0x18,0,0,0,0x48,0x8B,0xCF,0xE8,0x52,0xCF,0x13,0,0x45,0x84,0xFF,0x74,0x19,0x48,0x8B,0x06,0x4D,0x8B,0xC6,0xBA,0x03,0,0,0,0x48,0x8B,0xCE,0xFF,0x90,0xA0,0,0,0,0xE9,0x16,0x01,0,0)
+        [Array]::Copy($pattern,0,$short,16,$pattern.Length)
+        $guard=Get-NvidiaGuardPatch $short
+        Assert-Mock ($guard -and $guard.Offset -eq 40 -and $guard.Old.Count -eq 1 -and $guard.Old[0] -eq 0x74 -and $guard.New.Count -eq 1 -and $guard.New[0] -eq 0xEB) 'short NVIDIA guard patch not found'
+        $near=[byte[]]::new(96)
+        $near[15]=0x0F; $near[16]=0x84; $near[17]=0x15
+        $near[23]=0xBA; $near[24]=0x03
+        $near[28]=0x48; $near[29]=0x8B; $near[30]=0xCE
+        $near[31]=0xFF; $near[32]=0x90; $near[33]=0xA0
+        $near[37]=0xE9
+        $guard=Get-NvidiaGuardPatch $near
+        Assert-Mock ($guard -and $guard.Offset -eq 15 -and $guard.Old.Count -eq 6 -and $guard.New.Count -eq 6 -and $guard.New[0] -eq 0xE9 -and $guard.New[1] -eq 0x16 -and $guard.New[5] -eq 0x90) 'near NVIDIA guard patch not found'
+        Assert-Mock (!$short -or (Get-NvidiaGuardPatch ([byte[]]::new(80))) -eq $null) 'unexpected NVIDIA guard match'
         Assert-Mock (Resolve-Account) 'missing account not selected'
         $services.MiService=@{PathName='"C:\external\MiService.exe"';StartMode='Disabled'}
         try {Resolve-Account;throw 'disabled account accepted'} catch {if ($_.Exception.Message -notlike '*MiService*'){throw}}
@@ -601,8 +740,13 @@ function Test-PayloadTransaction {
         try {Install-Payload;throw 'missing repair injection'}catch{if ($_.Exception.Message -ne 'mock failure'){throw}}
         Assert-Mock ((Get-Content -LiteralPath (Join-Path $root 'host.bin') -Raw) -eq 'v1') 'original directory not restored'
         $failAt=''
+        $mockState.Drivers=$false
+        $failDrivers=$true
+        try {Install-Payload;throw 'missing driver failure'}catch{if ($_.Exception.Message -ne 'mock driver failure'){throw}}
+        Assert-Mock ((-not $mockState.Drivers) -and (Get-Content -LiteralPath (Join-Path $root 'host.bin') -Raw) -eq 'v1' -and $services.Count -eq 5) 'driver failure did not restore runtime'
+        $failDrivers=$false
         Install-Payload
-        Assert-Mock ($services.Count -eq 6 -and (Get-Content -LiteralPath (Join-Path $root 'host.bin') -Raw) -eq 'v2') 'repair failed'
+        Assert-Mock ($mockState.Drivers -and $services.Count -eq 6 -and (Get-Content -LiteralPath (Join-Path $root 'host.bin') -Raw) -eq 'v2') 'repair or driver deployment failed'
         $backup=Join-Path $base 'removed'
         $inventory=Get-Content -LiteralPath (Join-Path $root $marker) -Raw -Encoding UTF8 | ConvertFrom-Json
         [IO.File]::WriteAllText((Join-Path $root 'user.bin'),'preserve')
@@ -638,7 +782,7 @@ function Test-PayloadTransaction {
         $backup=Join-Path $base 'removed-account'
         Uninstall-Payload
         Assert-Mock ($services.Count -eq 0) 'owned account registration left behind'
-        Write-Output 'Runtime transaction tests passed: registration, collision, rollback, repair, uninstall, user file preservation.'
+        Write-Output 'Runtime transaction tests passed: registration, drivers, collision, rollback, repair, uninstall, user file preservation.'
     } finally {
         if ((Split-Path -Parent $base) -eq $temp -and (Split-Path -Leaf $base) -eq ('XiaomiConnect-mock-'+$token) -and (Test-Path -LiteralPath $base)) {
             Assert-PlainPath $base

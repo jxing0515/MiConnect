@@ -287,6 +287,22 @@ fn account_start_rules_only_apply_to_registered_owned_accounts() {
     }
 }
 
+fn driver_store_contains(repository: &Path, inf: &str) -> bool {
+    let prefix = format!("{}_amd64_", inf.to_ascii_lowercase());
+    std::fs::read_dir(repository)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .starts_with(&prefix)
+                && entry.path().join(inf).is_file()
+        })
+}
+
 pub fn dependency_notes() -> Vec<String> {
     let hive = RegKey::predef(HKEY_LOCAL_MACHINE);
     let dotnet = hive
@@ -294,14 +310,17 @@ pub fn dependency_notes() -> Vec<String> {
         .and_then(|k| k.get_value::<String, _>("InstallLocation"))
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(r"C:\Program Files\dotnet"));
-    optional_notes(&dotnet, |service| {
-        if service == "VirtualDisplayDriver" {
-            return Path::new(r"C:\Windows\System32\drivers\UMDF\VirtualDisplayDriver.dll")
-                .is_file();
-        }
-        hive.open_subkey(format!(r"SYSTEM\CurrentControlSet\Services\{service}"))
+    let repository = Path::new(r"C:\Windows\System32\DriverStore\FileRepository");
+    optional_notes(&dotnet, |service| match service {
+        "XiaomiBusEnumerator" => hive
+            .open_subkey(r"SYSTEM\CurrentControlSet\Services\XiaomiBusEnumerator")
             .and_then(|k| k.get_value::<u32, _>("Start"))
-            .is_ok_and(|v| v < 4)
+            .is_ok_and(|v| v < 4),
+        "VirtualAudio" => driver_store_contains(repository, "VirtualAudio.inf"),
+        "VirtualHID" => driver_store_contains(repository, "VirtualHID.inf"),
+        "VirtualCamera" => driver_store_contains(repository, "virtualcamera.inf"),
+        "VirtualDisplayDriver" => driver_store_contains(repository, "VirtualDisplayDriver.inf"),
+        _ => false,
     })
 }
 
@@ -321,7 +340,7 @@ fn optional_notes(dotnet: &Path, detected: impl Fn(&str) -> bool) -> Vec<String>
     }
     if !missing.is_empty() {
         notes.push(format!(
-            "未检测到以下虚拟驱动：{}。相关功能可能受限，请按需使用厂商驱动。",
+            "未检测到以下虚拟驱动：{}。可通过原厂修复，或修复 MiConnect 自管运行时补齐。",
             missing.join("、")
         ));
     }
@@ -776,7 +795,7 @@ pub fn run(
             ("Check", "正在检查现有服务和运行时目录…"),
             ("Extract", "正在校验并解包原厂组件…"),
             ("Signatures", "正在检查组件签名并生成文件清单…"),
-            ("Deploy", "正在部署运行时并核对服务注册…"),
+            ("Deploy", "正在部署运行时、核对服务注册并补齐虚拟驱动…"),
         ]
     };
     let events: Vec<_> = stages
@@ -853,20 +872,26 @@ pub fn apply(args: &[String]) -> Result<()> {
     let detail = match task {
         Task::FullUninstall => {
             full_detail = format!(
-                "将停止并注销共享的自管服务，结束残留的自管宿主，清理清单中未修改的文件。其他副本将无法使用该运行时。\n同时移除当前用户的程序入口及以下程序：\n{}\n保留个人文件、账号、缓存、备份和外部服务。",
+                "将停止并注销共享的自管服务，结束残留的自管宿主，清理清单中未修改的文件。其他副本将无法使用该运行时。\n同时移除当前用户的程序入口及以下程序：\n{}\n保留个人文件、账号、缓存、备份、已安装的共享虚拟驱动和外部服务。",
                 std::env::current_exe()?.display()
             );
             &full_detail
         }
         Task::Uninstall => {
-            "将注销本程序管理的服务并删除清单中未修改的文件。保留外部服务、用户数据和历史备份。"
+            "将注销本程序管理的服务并删除清单中未修改的文件。保留外部服务、用户数据、历史备份和已安装的共享虚拟驱动。"
         }
         Task::Repair if account => {
-            "将修复互联运行时及自管账号服务，保留旧目录。不安装驱动或 .NET。"
+            "将修复互联运行时及自管账号服务，同步补齐小米虚拟驱动，并在 NVIDIA 独显环境应用显卡兼容修正；保留旧目录。.NET 仅检测，不自动安装。"
         }
-        Task::Repair => "将修复互联运行时，保留旧目录和已有独立账号服务。不安装驱动或 .NET。",
-        _ if account => "将安装六项互联服务，并自动补齐缺少的小米账号服务。不安装驱动或 .NET。",
-        _ => "将安装六项互联服务，复用已有的小米账号服务。不安装驱动或 .NET。",
+        Task::Repair => {
+            "将修复互联运行时，同步补齐小米虚拟驱动，并在 NVIDIA 独显环境应用显卡兼容修正；保留旧目录和已有独立账号服务。.NET 仅检测，不自动安装。"
+        }
+        _ if account => {
+            "将安装六项互联服务、同步安装小米虚拟驱动，并在 NVIDIA 独显环境应用显卡兼容修正，自动补齐缺少的小米账号服务。.NET 仅检测，不自动安装。"
+        }
+        _ => {
+            "将安装六项互联服务、同步安装小米虚拟驱动，并在 NVIDIA 独显环境应用显卡兼容修正，复用已有小米账号服务。.NET 仅检测，不自动安装。"
+        }
     };
     let source = if matches!(task, Task::Uninstall | Task::FullUninstall) {
         String::new()
@@ -938,6 +963,18 @@ mod tests {
         ));
         assert!(!cancelled(&io::Error::from_raw_os_error(5).into()));
     }
+    #[test]
+    fn driver_store_detection_requires_the_matching_inf_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("virtualhid.inf_amd64_0123");
+        std::fs::create_dir(&package).unwrap();
+        std::fs::write(package.join("VirtualHID.inf"), []).unwrap();
+        assert!(driver_store_contains(dir.path(), "VirtualHID.inf"));
+        assert!(!driver_store_contains(dir.path(), "VirtualAudio.inf"));
+        std::fs::remove_file(package.join("VirtualHID.inf")).unwrap();
+        assert!(!driver_store_contains(dir.path(), "VirtualHID.inf"));
+    }
+
     #[test]
     fn optional_dependencies_report_only_missing_features() {
         let dir = tempfile::tempdir().unwrap();
