@@ -16,46 +16,34 @@ pub(crate) enum SettingsPage {
 }
 use SettingsPage::*;
 
-fn device_notice(
-    v: &View,
-    busy: bool,
-    empty: bool,
-    fallback: &'static str,
-) -> Option<&'static str> {
-    if busy {
-        Some("正在刷新设备…")
-    } else if v.failed && empty {
-        Some("无法读取设备，请检查连接")
-    } else if v.failed {
-        Some("刷新失败，显示上次的设备列表")
+fn device_notice(v: &View, empty: bool, fallback: &'static str) -> Option<&'static str> {
+    if v.failed {
+        Some(if empty {
+            "无法读取设备，请检查连接"
+        } else {
+            "暂时无法更新设备列表，显示上次结果"
+        })
     } else if v.updated.is_none() {
         Some("正在查找设备…")
-    } else if v.cached == Some(true) && empty {
-        Some("缓存中未找到设备")
-    } else if v.cached == Some(true) {
-        Some("显示缓存的设备列表")
     } else {
         empty.then_some(fallback)
     }
 }
 
 #[test]
-fn only_fresh_empty_devices_show_the_empty_message() {
+fn only_empty_devices_show_empty_message_without_technical_cache_labels() {
     let mut v = View::default();
-    let notice = |v: &View, empty| device_notice(v, false, empty, "暂无设备");
+    let notice = |v: &View, empty| device_notice(v, empty, "暂无设备");
     assert_eq!(notice(&v, true), Some("正在查找设备…"));
     v.updated = Some(std::time::Instant::now());
     assert_eq!(notice(&v, true), Some("暂无设备"));
     assert_eq!(notice(&v, false), None);
     v.cached = Some(true);
-    assert!(notice(&v, true).unwrap().contains("缓存"));
+    assert_eq!(notice(&v, true), Some("暂无设备"));
+    assert_eq!(notice(&v, false), None);
     v.failed = true;
     assert!(notice(&v, true).unwrap().contains("无法读取"));
-    assert!(notice(&v, false).unwrap().contains("上次"));
-    assert_eq!(
-        device_notice(&v, true, true, "暂无设备"),
-        Some("正在刷新设备…")
-    );
+    assert!(notice(&v, false).unwrap().contains("上次结果"));
 }
 
 const NAV: [(SettingsPage, &str, &str); 7] = [
@@ -183,6 +171,9 @@ impl Panel {
             let _ = self.cmd.try_send(Action::Tool(Request::Receiver(false)));
         }
         let entering = self.settings != Some(page);
+        if entering {
+            self.view.more.note.clear();
+        }
         self.selection.switch_settings(self.settings, page);
         self.settings = Some(page);
         if page == Receive {
@@ -268,18 +259,25 @@ impl Panel {
                 .flex_col()
                 .gap_2();
             list = list.child(note("置顶的设备会优先显示在托盘面板中。"));
-            if self.view.more.pin_busy {
-                list = list.child(note("正在核对置顶状态…"));
-            }
-            if !self.view.more.note.is_empty() {
-                list = list.child(note(self.view.more.note.clone()));
-            }
-            if let Some(message) = device_notice(
-                &self.view,
-                self.busy,
-                self.view.devices.is_empty(),
-                "暂无可管理的设备",
-            ) {
+            let status = if self.view.more.pin_busy {
+                "正在保存置顶设置…"
+            } else {
+                self.view.more.note.as_str()
+            };
+            list = list.child(div().flex_none().h(px(18.)).flex().items_center().child(
+                if status.is_empty() {
+                    div()
+                } else {
+                    div()
+                        .truncate()
+                        .text_size(px(12.))
+                        .opacity(0.76)
+                        .child(status.to_owned())
+                },
+            ));
+            if let Some(message) =
+                device_notice(&self.view, self.view.devices.is_empty(), "暂无设备")
+            {
                 list = list.child(card(self.dark).p_3().child(note(message)));
             }
             for (i, d) in self.view.devices.iter().enumerate() {

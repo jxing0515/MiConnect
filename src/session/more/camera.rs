@@ -210,10 +210,7 @@ impl CameraState {
                     Some(21) => "对端已关闭摄像头",
                     _ => "摄像头协同失败，请检查设备与驱动",
                 };
-                self.last_error = Some(match code {
-                    Some(n) => format!("{reason}（错误 {n}）"),
-                    None => reason.to_owned(),
-                });
+                self.last_error = Some(reason.to_owned());
                 self.note.clear();
             }
             _ => return false,
@@ -395,7 +392,10 @@ mod tests {
         assert!(!s.connected);
         assert!(s.can_select(&s.sources[0]));
         assert_eq!(s.sources.len(), 1);
-        assert!(s.last_error.as_deref().unwrap().contains("错误 15"));
+        assert_eq!(
+            s.last_error.as_deref(),
+            Some("当前应用不支持摄像头协同，请换用支持协同的视频应用")
+        );
     }
     #[test]
     fn missing_sources_distinguish_disabled_and_stopped() {

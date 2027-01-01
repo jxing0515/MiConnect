@@ -49,13 +49,13 @@ pub fn set_startup(enabled: bool) -> Result<()> {
         match key.get_value::<String, _>(RUN_NAME) {
             Ok(current) => ensure!(
                 current.eq_ignore_ascii_case(&expected),
-                "登录启动项指向其他目标，未修改"
+                "开机自启指向其他程序，未修改"
             ),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
         key.set_value(RUN_NAME, &expected)?;
-        ensure!(startup()? == Startup::Enabled, "登录启动项未确认");
+        ensure!(startup()? == Startup::Enabled, "开机自启未确认");
     } else {
         let key = match hkcu.open_subkey_with_flags(RUN_SUBKEY, KEY_READ | KEY_WRITE) {
             Ok(key) => key,
@@ -66,10 +66,10 @@ pub fn set_startup(enabled: bool) -> Result<()> {
             Ok(current) => {
                 ensure!(
                     current.eq_ignore_ascii_case(&expected),
-                    "登录启动项不是本程序，未修改"
+                    "开机自启不属于本程序，未修改"
                 );
                 key.delete_value(RUN_NAME)?;
-                ensure!(startup()? == Startup::Absent, "登录启动项删除未确认");
+                ensure!(startup()? == Startup::Absent, "关闭开机自启未确认");
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),

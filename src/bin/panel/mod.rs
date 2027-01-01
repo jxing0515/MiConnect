@@ -504,7 +504,7 @@ impl Panel {
                         refresh_receiver(&mut p.view.tools, &p.cmd);
                     }
                     if picked.is_some() {
-                        p.view.tools.share_note = "接收目录已变化或暂不可用，请重新选择".into();
+                        p.view.tools.share_note = "接收目录已变化或无法访问，请重新选择".into();
                     }
                 } else if let Some(path) = picked {
                     p.selection.confirm_share(

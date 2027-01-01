@@ -755,7 +755,7 @@ pub(super) async fn respond(
         let data = rpc(owner, LIST, json!({})).await?;
         ensure!(
             flag(&data["devicesAreCached"]) == Some(false),
-            "设备目录仍为缓存，无法核对热点设备"
+            "设备列表尚未同步，暂时无法核对热点设备"
         );
         let Some(device) = data["devices"].as_array().and_then(|rows| {
             rows.iter().find(|d| {

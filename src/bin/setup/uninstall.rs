@@ -101,7 +101,7 @@ pub(super) fn run(progress: Option<&async_channel::Sender<String>>) -> Result<bo
         let _ = progress.force_send("请在卸载确认窗口核对要移除的程序和系统入口。".into());
     }
     if mode != Mode::Owned && rfd::MessageDialog::new().set_title("卸载 MiConnect")
-        .set_description(format!("{detail}\n将删除以下程序及指向它的登录启动项、发送到和右键菜单：\n{}\n\n保留账号、个人文件、缓存及备份。请先退出其他互联客户端。是否继续？",exe.display()))
+        .set_description(format!("{detail}\n将删除以下程序及其开机自启项、发送到菜单和右键菜单：\n{}\n\n保留账号、个人文件、缓存及备份。请先退出其他互联客户端。是否继续？",exe.display()))
         .set_buttons(rfd::MessageButtons::YesNo).show() != rfd::MessageDialogResult::Yes {
         return Ok(false);
     }
@@ -133,8 +133,8 @@ fn cleanup_result(mode: Mode, result: Result<()>) -> Result<bool> {
 }
 
 fn cleanup(exe: &Path) -> Result<()> {
-    if shell::startup().context("无法检查登录启动项")? == shell::Startup::Enabled {
-        shell::set_startup(false).context("无法移除登录启动项")?;
+    if shell::startup().context("无法检查开机自启")? == shell::Startup::Enabled {
+        shell::set_startup(false).context("无法关闭开机自启")?;
     }
     if shell::send_to().context("无法检查“发送到”菜单")? == shell::SendTo::Installed {
         shell::set_send_to(false).context("无法移除“发送到”菜单")?;

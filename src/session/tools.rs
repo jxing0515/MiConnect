@@ -534,7 +534,7 @@ fn task_rows(status: &Value, progress: &Value) -> Vec<TransferTask> {
         .take(30)
         .map(|s| {
             let state = task_state(s);
-            let status = labels.get(state).copied().unwrap_or("状态未知");
+            let status = labels.get(state).copied().unwrap_or("状态未同步");
             let id = TransferId::parse(s);
             let name = s["task"]["deviceName"].as_str().unwrap_or("互传任务");
             let direction = match id.as_ref().and_then(|id| id.direction) {
@@ -865,7 +865,7 @@ impl Tools {
                 let _ = archive::remove(&entry.path);
             }
             if removed || self.share_open {
-                self.share_note = format!("发送创建失败 · 错误 {result}");
+                self.share_note = "未能创建发送任务，请稍后重试".into();
                 self.dirty = self.share_open;
                 return true;
             }
@@ -1058,7 +1058,7 @@ async fn fetch_tasks(pid: Option<u32>, tx: &watch::Sender<Cache>) {
     };
     tx.send_modify(|c| {
         let t = &mut c.tools;
-        const UNAVAILABLE: &str = "任务列表暂不可用，正在重试，暂不能维护";
+        const UNAVAILABLE: &str = "传输任务状态尚未同步，请稍候再试";
         let Ok(status) = status else {
             t.active_transfers = true;
             t.share_note = UNAVAILABLE.into();
@@ -1200,9 +1200,9 @@ async fn read_receiver(pid: Option<u32>, tx: &watch::Sender<Cache>) {
         c.tools.receiver_name = name;
         c.tools.receiver_note =
             if c.tools.receive_scope.is_none() || c.tools.download_folder.is_none() {
-                "部分接收设置暂不可用，请刷新".into()
+                "部分接收设置尚未读取，请重试刷新".into()
             } else if c.tools.receiver_name.is_none() {
-                "接收名称暂不可用，仍可刷新".into()
+                "尚未读取到接收名称，可重试刷新".into()
             } else {
                 String::new()
             };
@@ -1257,7 +1257,9 @@ fn mutation_owner(pid: Option<u32>) -> Result<Option<u32>> {
 
 async fn cancel_task(pid: Option<u32>, tx: &watch::Sender<Cache>, selected: TransferTask) {
     let Ok(pid) = mutation_owner(pid) else {
-        tx.send_modify(|c| c.tools.share_note = "互联宿主已变化，请刷新后重试".into());
+        tx.send_modify(|c| {
+            c.tools.share_note = "互联服务已变化，请重新打开 MiConnect 后重试".into()
+        });
         return;
     };
     let Some(id) = selected
@@ -1389,7 +1391,9 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
         }),
         Request::Answer(item, accept) => {
             let Some(pid) = pid else {
-                tx.send_modify(|c| c.tools.share_note = "互传服务未连接，请刷新后重试".into());
+                tx.send_modify(|c| {
+                    c.tools.share_note = "未连接到互传服务，请重新打开 MiConnect 后重试".into()
+                });
                 return;
             };
             if !tx.borrow().tools.can_answer(&item) {
@@ -1460,7 +1464,9 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
         Request::Cancel(task) => cancel_task(pid, tx, task).await,
         Request::SetScope(previous, requested) => {
             let Ok(pid) = mutation_owner(pid) else {
-                tx.send_modify(|c| c.tools.share_note = "互联宿主已变化，请刷新后重试".into());
+                tx.send_modify(|c| {
+                    c.tools.share_note = "互联服务已变化，请重新打开 MiConnect 后重试".into()
+                });
                 return;
             };
             let current = rpc(pid, DISCOVERY_STATUS, json!({}))
@@ -1493,7 +1499,9 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
         }
         Request::SetDownloadFolder(previous, path) => {
             let Ok(pid) = mutation_owner(pid) else {
-                tx.send_modify(|c| c.tools.share_note = "互联宿主已变化，请刷新后重试".into());
+                tx.send_modify(|c| {
+                    c.tools.share_note = "互联服务已变化，请重新打开 MiConnect 后重试".into()
+                });
                 return;
             };
             let current = rpc(pid, DOWNLOAD_FOLDER, json!({}))
@@ -1508,7 +1516,7 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
                 || path.to_str().is_none()
             {
                 tx.send_modify(|c| {
-                    c.tools.share_note = "接收目录已变化或不可用，请重新选择".into()
+                    c.tools.share_note = "接收目录已变化或无法访问，请重新选择".into()
                 });
                 read_receiver(pid, tx).await;
                 return;
@@ -1566,7 +1574,9 @@ pub(super) async fn handle(pid: Option<u32>, tx: &watch::Sender<Cache>, req: Req
             requested,
         } => {
             let Some(pid) = pid else {
-                tx.send_modify(|c| c.tools.receiver_note = "互联宿主未连接，接收名称未修改".into());
+                tx.send_modify(|c| {
+                    c.tools.receiver_note = "未连接到互联服务，接收名称未修改".into()
+                });
                 return;
             };
             let name = requested.trim().to_owned();
@@ -2112,7 +2122,7 @@ mod tests {
         TASK_STATUS.with_borrow_mut(|v| *v = Some(json!({})));
         handle(Some(7), &tx, Request::Share).await;
         assert!(tx.borrow().tools.transfers_busy());
-        assert!(tx.borrow().tools.share_note.contains("任务列表暂不可用"));
+        assert!(tx.borrow().tools.share_note.contains("尚未同步"));
         TASK_STATUS.with_borrow_mut(|v| *v = None);
         tick(Some(7), &tx).await;
         assert!(!tx.borrow().tools.transfers_busy());
@@ -2130,7 +2140,7 @@ mod tests {
             assert!(tx.borrow().tools.transfers_busy());
             assert!(!tx.borrow().locally_idle());
             let task = tx.borrow().tools.tasks[0].clone();
-            assert!(task.label.contains("状态未知"));
+            assert!(task.label.contains("状态未同步"));
             assert!(!task.can_cancel() && !task.removable());
             handle(Some(7), &tx, Request::Close).await;
             TASK_STATUS.with_borrow_mut(|v| *v = Some(json!({"statuses":[{"state":"12"}]})));
@@ -2458,7 +2468,7 @@ mod tests {
         RECEIVER.with_borrow_mut(String::clear);
         handle(Some(7), &tx, Request::Receiver(true)).await;
         assert!(!tx.borrow().tools.receiver_loading);
-        assert!(tx.borrow().tools.receiver_note.contains("暂不可用"));
+        assert!(tx.borrow().tools.receiver_note.contains("尚未读取"));
         RECEIVER.with_borrow_mut(|name| *name = "电脑".into());
         handle(Some(7), &tx, Request::Receiver(true)).await;
         let c = tx.borrow();
@@ -3079,7 +3089,8 @@ mod tests {
         );
         assert!(tx.borrow().tools.staged.is_empty());
         assert!(!path.exists());
-        assert!(tx.borrow().tools.share_note.contains("301"));
+        let note = &tx.borrow().tools.share_note;
+        assert!(note.contains("未能创建发送任务") && !note.contains("301"));
         Ok(())
     }
     #[test]

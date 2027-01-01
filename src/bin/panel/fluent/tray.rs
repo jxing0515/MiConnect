@@ -363,7 +363,7 @@ impl Panel {
                     .min_w(px(0.))
                     .text_size(px(13.))
                     .text_color(t.muted())
-                    .child(device_notice(v, false, true, empty).unwrap_or(empty)),
+                    .child(device_notice(v, true, empty).unwrap_or(empty)),
             );
         }
         strip = strip.child(
@@ -859,7 +859,7 @@ impl Panel {
                 } else {
                     "暂无可用设备，请检查连接"
                 };
-                if let Some(message) = device_notice(v, false, count == 0, empty) {
+                if let Some(message) = device_notice(v, count == 0, empty) {
                     body = body.child(note(message));
                 }
             }
@@ -869,7 +869,7 @@ impl Panel {
                 div()
                     .text_size(px(13.))
                     .text_color(t.muted())
-                    .child("共存模式仅供查看，请在独立模式中操作设备。"),
+                    .child("当前由其他互联客户端管理，只能查看，暂时无法操作设备。"),
             );
         }
         if v.listening && !matches!(v.controls.note.as_str(), "" | "已订阅状态事件") {

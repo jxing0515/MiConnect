@@ -64,7 +64,7 @@ pub(super) async fn read(tx: &watch::Sender<Cache>) -> Result<()> {
         Err(error) => {
             tx.send_modify(|c| {
                 c.more.account = Account {
-                    status: "业务宿主或账号服务暂不可用，可启动业务宿主后刷新".into(),
+                    status: "暂时无法读取账号信息，请启动小米账号服务后重试".into(),
                     ..Default::default()
                 }
             });
@@ -119,13 +119,13 @@ async fn ensure_business() -> Result<()> {
     let outcome: Result<()> = async {
         loop {
             if let Ok(client) = ClientOptions::new().open(pipe) {
-                ensure!(verify(&client, exe)? == pid, "业务宿主身份已变化");
+                ensure!(verify(&client, exe)? == pid, "小米账号服务身份已变化");
                 return Ok(());
             }
             if child.try_wait()?.is_some() {
-                bail!("业务宿主提前退出");
+                bail!("小米账号服务提前退出");
             }
-            ensure!(Instant::now() < deadline, "业务宿主未就绪");
+            ensure!(Instant::now() < deadline, "小米账号服务未就绪");
             sleep(Duration::from_millis(200)).await;
         }
     }

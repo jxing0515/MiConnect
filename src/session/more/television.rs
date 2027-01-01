@@ -303,7 +303,7 @@ async fn check(owner: Option<u32>, tx: &watch::Sender<Cache>, selected: &Televis
     let state = &c.more.television;
     ensure!(
         state.can_cast(selected),
-        "电视离线、目录仍为缓存，或已有其他投屏"
+        "当前无法投屏，请确认电视在线且没有其他投屏"
     );
     Ok(())
 }

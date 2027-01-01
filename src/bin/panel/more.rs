@@ -105,6 +105,13 @@ impl Panel {
             .as_ref()
             .filter(|p| p.kind == toggle.kind);
         let enabled = pending.unwrap_or(toggle).enabled;
+        let status = if pending.is_some() {
+            "保存中"
+        } else if enabled {
+            "已开启"
+        } else {
+            "已关闭"
+        };
         let mut row = div()
             .flex()
             .items_center()
@@ -113,13 +120,14 @@ impl Panel {
             .px_4()
             .py_2()
             .child(div().flex_1().min_w(px(0.)).child(label))
-            .child(note(if pending.is_some() {
-                "正在保存…"
-            } else if enabled {
-                "开"
-            } else {
-                "关"
-            }));
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(54.))
+                    .flex()
+                    .justify_end()
+                    .child(note(status)),
+            );
         if self.view.listening {
             let toggle = toggle.clone();
             row = row.child(
@@ -156,7 +164,7 @@ impl Panel {
 
     pub(super) fn apply_setting(&mut self, request: MoreRequest, cx: &mut Context<Self>) -> bool {
         if self.cmd.try_send(Action::More(request)).is_err() {
-            self.view.more.note = "互联已断开，操作未提交".into();
+            self.view.more.note = "未连接到互联服务，设置未提交".into();
             cx.notify();
             return false;
         }
@@ -225,7 +233,9 @@ impl Panel {
                             Section::Account => "登录状态",
                             Section::Settings => match self.settings {
                                 Some(SettingsPage::Shortcuts) => "管理键盘组合与冲突",
-                                Some(SettingsPage::System) => "管理本机与 Windows 的集成",
+                                Some(SettingsPage::System) => {
+                                    "管理开机启动、右键菜单与 Windows 显示设置"
+                                }
                                 _ => "选择要启用的跨设备功能",
                             },
                         }))
@@ -236,16 +246,34 @@ impl Panel {
                         ))),
                 );
             }
-            if !state.note.is_empty() {
-                body = body.child(note(state.note.clone()).flex_none());
-            }
+            let status = if section == Section::Settings
+                && self.settings == Some(SettingsPage::Features)
+                && !state.settings.loaded
+                && state.note.is_empty()
+            {
+                "正在读取功能设置…"
+            } else {
+                state.note.as_str()
+            };
+            // Keep a fixed status line so saving a toggle never shifts the controls.
+            body = body.child(div().flex_none().h(px(18.)).flex().items_center().child(
+                if status.is_empty() {
+                    div()
+                } else {
+                    div()
+                        .truncate()
+                        .text_size(px(12.))
+                        .opacity(0.76)
+                        .child(status.to_owned())
+                },
+            ));
             if !self.view.listening && section != Section::Account {
-                body = body.child(note("操作需要独立事件监听模式").flex_none());
+                body = body.child(note("未连接到互联服务，暂时无法操作").flex_none());
             }
             match section {
                 Section::Camera => {
                     if let Some(error) = &state.camera.last_error {
-                        body = body.child(note(format!("上次连接失败 · {error}")).flex_none());
+                        body = body.child(note(format!("上次连接失败：{error}")).flex_none());
                     }
                     if state.camera.prompt {
                         body = body.child(note("有应用正在请求协同摄像头").flex_none());
@@ -404,7 +432,7 @@ impl Panel {
                             body = body.child(note("暂无可用电视，请连接同账号电视并刷新"));
                         }
                         if state.television.cached {
-                            body = body.child(note("电视目录仍来自缓存，等待实时更新后可操作"));
+                            body = body.child(note("电视列表尚未更新，请刷新后重试"));
                         }
                         for (i, device) in state.television.devices.iter().enumerate() {
                             body = body.child(div().child(device.name.clone()).child(note(
@@ -620,12 +648,6 @@ impl Panel {
                             ));
                         }
                     }
-                    if page == Some(SettingsPage::Features)
-                        && !state.settings.loaded
-                        && state.note.is_empty()
-                    {
-                        body = body.child(note("正在查询原厂功能目录"));
-                    }
                     if page == Some(SettingsPage::Features) {
                         let mut rows = fluent::card(self.dark).flex().flex_col();
                         let mut empty = true;
@@ -702,8 +724,19 @@ impl Panel {
                                         .when(!empty, |r| {
                                             r.border_t_1().border_color(gpui::rgba(0x88888825))
                                         })
-                                        .child(choice.kind.title())
-                                        .when(pending.is_some(), |row| row.child(note("正在保存…")))
+                                        .child(
+                                            div().flex_1().min_w(px(0.)).child(choice.kind.title()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .w(px(48.))
+                                                .flex()
+                                                .justify_end()
+                                                .when(pending.is_some(), |slot| {
+                                                    slot.child(note("保存中"))
+                                                }),
+                                        )
                                         .child(options),
                                 );
                                 empty = false;
@@ -735,12 +768,12 @@ impl Panel {
                         group = group.child(note(state.settings.region.clone()).flex_none());
                         let radio_label = |value: Option<bool>| match value {
                             Some(true) => "已开启",
-                            Some(false) => "未开启",
-                            None => "未知",
+                            Some(false) => "已关闭",
+                            None => "尚未读取",
                         };
                         let radio = &state.settings.radio;
                         group = group.child(note(format!(
-                            "无线模块 · Wi-Fi {} · 蓝牙 {}",
+                            "Wi-Fi {} · 蓝牙 {}",
                             radio_label(radio.wifi),
                             radio_label(radio.bluetooth)
                         )));
@@ -757,31 +790,32 @@ impl Panel {
                             && (radio.wifi == Some(false) || radio.bluetooth == Some(false))
                         {
                             radio_row = radio_row.child(self.more_action(
-                                "开启无线模块",
+                                "开启蓝牙和 Wi-Fi",
                                 "radio-repair",
-                                "将使用 MiConnect 开启蓝牙和 Wi-Fi？".into(),
+                                "使用 MiConnect 开启蓝牙和 Wi-Fi？".into(),
                                 MoreRequest::RepairRadio,
                                 cx,
                             ));
                         }
                         group = group.child(radio_row);
                         body = body.child(group);
-                        let mut group = block("资源管理器");
+                        let mut group = block("文件发送入口");
                         let send_to = &state.settings;
-                        group = group.child(note(if send_to.send_to == Some(true) {
-                            "右键发送 · 已添加到「发送到」菜单"
-                        } else if send_to.send_to == Some(false) {
-                            "右键发送 · 未添加到「发送到」菜单"
-                        } else {
-                            "右键发送 · 状态未知"
-                        }));
+                        let send_state = match send_to.send_to {
+                            Some(true) => "已添加",
+                            Some(false) => "未添加",
+                            None if !send_to.send_to_note.is_empty() => "未读取",
+                            None if self.view.listening => "正在读取…",
+                            None => "无法读取",
+                        };
+                        group = group.child(note(format!("「发送到」菜单 · {send_state}")));
                         if !send_to.send_to_note.is_empty() {
                             group = group.child(note(send_to.send_to_note.clone()));
                         }
                         if self.view.listening && !send_to.send_to_blocked {
                             if send_to.send_to == Some(true) {
                                 group = group.child(self.more_action(
-                                    "移除「发送到」快捷方式",
+                                    "从「发送到」菜单移除",
                                     "sendto-remove",
                                     "从当前用户的「发送到」菜单移除 MiConnect？".into(),
                                     MoreRequest::SendTo(false),
@@ -800,109 +834,92 @@ impl Panel {
                         use session::shell::SendTo;
                         match state.settings.explorer {
                             Some(status @ (SendTo::Installed | SendTo::Absent)) => {
-                                let add = status == SendTo::Absent;
-                                group = group.child(note(
-                                    "资源管理器经典右键菜单 · 支持多选，大批量请用「发送到」",
-                                ));
+                                let installed = status == SendTo::Installed;
+                                group = group.child(note(if installed {
+                                    "经典右键菜单 · 已添加"
+                                } else {
+                                    "经典右键菜单 · 未添加"
+                                }));
                                 group = group.child(self.more_action(
-                                    if add {
-                                        "添加右键发送"
+                                    if installed {
+                                        "移除经典右键菜单"
                                     } else {
-                                        "移除右键发送"
+                                        "添加经典右键菜单"
                                     },
                                     "explorer-verb",
                                     format!(
-                                        "为当前用户{}「通过 MiConnect 发送」菜单？",
-                                        if add { "添加" } else { "移除" }
+                                        "为当前用户{}「通过 MiConnect 发送」经典右键菜单？",
+                                        if installed { "移除" } else { "添加" }
                                     ),
-                                    MoreRequest::Explorer(add),
+                                    MoreRequest::Explorer(!installed),
                                     cx,
                                 ));
                             }
                             Some(SendTo::Other) => {
-                                group = group.child(note("同名右键菜单配置不同，未修改"))
+                                group = group
+                                    .child(note("经典右键菜单 · 名称已被其他程序占用，未修改"));
                             }
-                            None => group = group.child(note("右键菜单状态不可用")),
+                            None if self.view.listening => {
+                                group = group.child(note("经典右键菜单 · 正在读取…"));
+                            }
+                            None => {
+                                group = group.child(note("经典右键菜单 · 无法读取"));
+                            }
                         }
+                        group = group.child(note(
+                            "支持一次发送多个文件；文件较多时建议使用「发送到」菜单。",
+                        ));
                         body = body.child(group);
-                        let mut group = block("登录与启动");
+                        let mut group = block("开机启动");
                         let startup = &state.settings;
-                        group = group.child(note(if startup.startup == Some(true) {
-                            "开机自启 · 已添加登录启动项"
-                        } else if startup.startup == Some(false) {
-                            "开机自启 · 未添加登录启动项"
-                        } else {
-                            "开机自启 · 状态未知"
-                        }));
+                        let startup_state = match startup.startup {
+                            Some(true) => "已开启",
+                            Some(false) => "已关闭",
+                            None if !startup.startup_note.is_empty() => "未读取",
+                            None if self.view.listening => "正在读取…",
+                            None => "无法读取",
+                        };
+                        group = group.child(note(format!("开机自启 · {startup_state}")));
                         if !startup.startup_note.is_empty() {
                             group = group.child(note(startup.startup_note.clone()));
                         }
                         if self.view.listening && !startup.startup_blocked {
                             if startup.startup == Some(true) {
                                 group = group.child(self.more_action(
-                                    "移除登录启动项",
+                                    "关闭开机自启",
                                     "startup-remove",
-                                    "从当前用户的登录启动项移除 MiConnect？".into(),
+                                    "关闭 MiConnect 开机自启？".into(),
                                     MoreRequest::Startup(false),
                                     cx,
                                 ));
                             } else if startup.startup == Some(false) {
-                                group = group.child(
-                                    self.more_action(
-                                        "添加登录启动项",
-                                        "startup-add",
-                                        "在当前用户的登录启动项添加 MiConnect（启动后驻留托盘）？"
-                                            .into(),
-                                        MoreRequest::Startup(true),
-                                        cx,
-                                    ),
-                                );
+                                group = group.child(self.more_action(
+                                    "开启开机自启",
+                                    "startup-add",
+                                    "开启 MiConnect 开机自启（登录后静默驻留托盘）？".into(),
+                                    MoreRequest::Startup(true),
+                                    cx,
+                                ));
                             }
                         }
                         body = body.child(group);
-                        let mut group = block("电源与显示");
-                        let mut system_row = div().flex().gap_1().flex_wrap();
-                        let power_save = state.settings.power_save;
-                        group = group.child(note(match power_save {
-                            Some(true) => "互联省电模式 · 已开启",
-                            Some(false) => "互联省电模式 · 已关闭",
-                            None => "互联省电模式 · 状态未知（需原厂事件或手动操作）",
-                        }));
-                        if self.view.listening {
-                            let next = power_save != Some(true);
-                            system_row = system_row.child(
-                                self.more_action(
-                                    if next {
-                                        "开启互联省电模式"
-                                    } else {
-                                        "关闭互联省电模式"
-                                    },
-                                    "power-save",
-                                    if next {
-                                        "请求原厂互联宿主开启电池省电模式？"
-                                    } else {
-                                        "请求原厂互联宿主关闭电池省电模式？"
-                                    }
-                                    .into(),
-                                    MoreRequest::PowerSave(next),
-                                    cx,
-                                ),
-                            );
-                        }
-                        system_row = system_row.child(self.more_action(
+                        let mut group = block("显示");
+                        group =
+                            group.child(note("扩展屏的排列与分辨率在 Windows 显示设置中调整。"));
+                        group = group.child(self.more_action(
                             "打开 Windows 显示设置",
                             "display-settings",
                             "打开 Windows 显示设置调整扩展屏排列？".into(),
                             MoreRequest::DisplaySettings,
                             cx,
                         ));
-                        body = body.child(group.child(system_row));
+                        body = body.child(group);
                         body = body.child(block("维护与卸载")
-                            .child(note("修复或仅移除运行时，请选择维护。完整卸载还会删除当前程序及其系统入口，保留个人文件。"))
-                            .child(button("退出并维护…").id("maintain-app").on_click(cx.listener(|p, _, _, _| {
+                            .child(note("修复运行时或仅移除运行环境，请选择「维护运行时」。完整卸载会移除程序及系统入口，但保留个人文件。"))
+                            .child(button("维护运行时…").id("maintain-app").on_click(cx.listener(|p, _, _, _| {
                                 let _ = p.tx.try_send(Msg::Setup);
                             })))
-                            .child(button("退出并卸载…").id("uninstall-app").on_click(cx.listener(|p, _, _, _| {
+                            .child(button("卸载 MiConnect…").id("uninstall-app").on_click(cx.listener(|p, _, _, _| {
                                 let _ = p.tx.try_send(Msg::Uninstall);
                             }))));
                     }
@@ -943,7 +960,7 @@ impl Panel {
                                 continue;
                             };
                             let Some(old) = value else {
-                                body = body.child(note(format!("{title} · 快捷键不可用")));
+                                body = body.child(note(format!("{title} · 未设置快捷键")));
                                 continue;
                             };
                             let mut row = div()
@@ -1114,13 +1131,13 @@ impl Panel {
                         self.dark,
                     )));
                     if account.busy {
-                        body = body.child(note("正在等待原厂账号服务…"));
+                        body = body.child(note("正在等待小米账号服务响应…"));
                     } else {
                         if account.logged_in.is_none() {
                             body = body.child(self.more_action(
-                                "启动业务宿主",
+                                "启动小米账号服务",
                                 "account-start",
-                                "启动经核验的小米业务宿主以读取账号？".into(),
+                                "启动小米账号服务以读取登录状态？".into(),
                                 MoreRequest::Account(AccountAction::StartBusiness),
                                 cx,
                             ));
@@ -1219,6 +1236,7 @@ impl Panel {
                             )
                             .on_click(cx.listener(move |p, _, _, cx| {
                                 p.selection.feature_tab = idx;
+                                p.view.more.note.clear();
                                 cx.notify();
                             })),
                     );

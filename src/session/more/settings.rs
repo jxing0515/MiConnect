@@ -266,7 +266,7 @@ impl SettingsState {
             } else {
                 self.radio.wifi = None;
                 self.radio.bluetooth = None;
-                self.radio.note = "无线模块状态已变化，请重新检查".into();
+                self.radio.note = "蓝牙或 Wi-Fi 状态已变化，请重新检查".into();
             }
             return true;
         }
@@ -467,7 +467,7 @@ pub(super) async fn read_radio(owner: Option<u32>, tx: &watch::Sender<Cache>) {
             wifi,
             bluetooth,
             note: if wifi.is_none() || bluetooth.is_none() {
-                "无线状态读取失败，请重试".into()
+                "未能读取蓝牙或 Wi-Fi 状态，请重试".into()
             } else {
                 String::new()
             },
@@ -499,7 +499,7 @@ pub(super) async fn repair_radio(owner: Option<u32>, tx: &watch::Sender<Cache>) 
                 if radio.wifi == Some(true) && radio.bluetooth == Some(true) {
                     "蓝牙和 Wi-Fi 已开启"
                 } else {
-                    "已请求开启无线模块，请稍后重新检查"
+                    "已请求开启蓝牙和 Wi-Fi，请稍后重新检查"
                 },
             );
             Ok(())
@@ -508,7 +508,7 @@ pub(super) async fn repair_radio(owner: Option<u32>, tx: &watch::Sender<Cache>) 
             note(
                 tx,
                 format!(
-                    "开启无线模块失败：{}",
+                    "开启蓝牙和 Wi-Fi 失败：{}",
                     error.to_string().chars().take(80).collect::<String>()
                 ),
             );
@@ -540,7 +540,7 @@ pub(super) async fn read_send_to(tx: &watch::Sender<Cache>) -> Result<()> {
                 settings.send_to = None;
                 settings.send_to_blocked = false;
                 settings.send_to_note = format!(
-                    "发送到菜单状态不可用：{}",
+                    "未能读取「发送到」菜单设置：{}",
                     error.to_string().chars().take(80).collect::<String>()
                 );
             }
@@ -582,13 +582,13 @@ pub(super) async fn read_startup(tx: &watch::Sender<Cache>) -> Result<()> {
             Ok(super::super::shell::Startup::Other) => {
                 settings.startup = Some(false);
                 settings.startup_blocked = true;
-                settings.startup_note = "登录启动项已有同名值指向其他目标，未修改".into();
+                settings.startup_note = "开机自启名称已被其他程序占用，未修改".into();
             }
             Err(error) => {
                 settings.startup = None;
                 settings.startup_blocked = false;
                 settings.startup_note = format!(
-                    "登录启动项状态不可用：{}",
+                    "未能读取开机自启设置：{}",
                     error.to_string().chars().take(80).collect::<String>()
                 );
             }
@@ -604,9 +604,9 @@ pub(super) async fn set_startup(tx: &watch::Sender<Cache>, enabled: bool) -> Res
     note(
         tx,
         if enabled {
-            "已添加到登录启动项"
+            "已开启开机自启"
         } else {
-            "已从登录启动项移除"
+            "已关闭开机自启"
         },
     );
     Ok(())
@@ -702,7 +702,7 @@ pub(super) async fn set(
             statuses["statuses"]
                 .as_array()
                 .is_some_and(|rows| rows.iter().all(transfer_finished)),
-            "存在活动任务或状态未知"
+            "仍有传输任务正在运行，或任务状态尚未同步"
         );
     }
     let telephone =
@@ -744,7 +744,7 @@ pub(super) async fn set(
     }
     result?;
     ensure!(actual == enabled, "开关未生效");
-    note(tx, "设置已更新");
+    note(tx, "设置已保存");
     Ok(())
 }
 pub(super) async fn set_choice(
@@ -780,7 +780,7 @@ pub(super) async fn set_choice(
         }
     });
     ensure!(actual == value, "设置未生效");
-    note(tx, "设置已更新");
+    note(tx, "设置已保存");
     Ok(())
 }
 
