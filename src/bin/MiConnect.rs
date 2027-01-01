@@ -135,6 +135,7 @@ fn appearance_round_trips_and_overrides_system_only_when_selected() {
 
 struct Panel {
     dark: bool,
+    mica_theme: Option<(Appearance, gpui::WindowAppearance)>,
     settings: Option<panel::SettingsPage>,
     paste_target: Option<session::PasteTarget>,
     clipboard_shortcut: std::rc::Rc<std::cell::Cell<bool>>,
@@ -206,10 +207,14 @@ fn dot(color: u32) -> gpui::Div {
 impl Render for Panel {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mode = *cx.global::<Appearance>();
-        self.dark = mode.dark(w.appearance());
-        self.surface(cx).when(mode != Appearance::System, |root| {
-            root.bg(rgb(if self.dark { 0x202020 } else { 0xf3f3f3 }))
-        })
+        let system = w.appearance();
+        self.dark = mode.dark(system);
+        // GPUI resets the DWM attribute whenever Windows changes appearance.
+        if self.mica_theme != Some((mode, system)) {
+            self.mica_theme = Some((mode, system));
+            set_mica_dark(w, self.dark);
+        }
+        self.surface(cx)
     }
 }
 
@@ -284,6 +289,20 @@ fn visible(w: &Window) -> bool {
     hwnd(w).is_some_and(|h| unsafe {
         windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(h) != 0
     })
+}
+
+fn set_mica_dark(w: &Window, dark: bool) {
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+    let Some(h) = hwnd(w) else { return };
+    let enabled = i32::from(dark);
+    unsafe {
+        DwmSetWindowAttribute(
+            h,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&enabled as *const i32).cast(),
+            std::mem::size_of_val(&enabled) as u32,
+        );
+    }
 }
 
 fn extend_mica(w: &Window) {
@@ -777,6 +796,7 @@ fn main() {
                                             .detach();
                                         let mut panel = Panel {
                                             dark: false,
+                                            mica_theme: None,
                                             settings: None,
                                             paste_target: None,
                                             clipboard_shortcut: shared,
@@ -1174,6 +1194,7 @@ fn main() {
                                         }
                                         Panel {
                                             dark: false,
+                                            mica_theme: None,
                                             settings: None,
                                             paste_target,
                                             clipboard_shortcut: shortcut_enabled,
